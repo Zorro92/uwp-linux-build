@@ -1,0 +1,22 @@
+<!-- Builds the muxc XAML compiler task with the in-process XbfKit XBF writer (see build-task.sh).
+     The two changed sources come from muxc branch "xbfkit" (extracted to $(XbfKitMuxcSources)), so the muxc
+     checkout can stay on its own branch. -->
+<Project>
+  <PropertyGroup>
+    <DefineConstants>$(DefineConstants);UWPLB_XBFKIT</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="BuildTasks/Microsoft/Xaml/XBF/XbfGenerator.cs" />
+    <Compile Remove="BuildTasks\Microsoft\Xaml\XBF\XbfGenerator.cs" />
+    <Compile Include="$(XbfKitMuxcSources)/XbfGenerator.cs" />
+    <Compile Include="$(XbfKitMuxcSources)/ManagedXbfWriter.cs" />
+    <Reference Include="XbfKit">
+      <HintPath>$(XbfKitAssembly)</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' != 'net8.0'">
+    <PackageReference Include="System.CodeDom" Version="8.0.0" />
+    <PackageReference Include="System.Security.Permissions" Version="8.0.0" />
+  </ItemGroup>
+</Project>

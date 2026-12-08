@@ -1,0 +1,15 @@
+project = "Hello.Xaml.csproj"
+output_name = "Hello.Xaml"
+package_name = "Hello.Xaml_{version}_x64.msix"
+
+[app]
+managed = true
+xaml = true
+
+[manifest]
+base = "source"
+source = "Package.appxmanifest"
+
+[pri]
+entries = ["Assets"]
+embed_xbf = true

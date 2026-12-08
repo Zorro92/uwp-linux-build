@@ -1,0 +1,653 @@
+From 51621600750dd6496dbdebcc14671ff490dc24d1 Mon Sep 17 00:00:00 2001
+From: uwp-linux-build <uwp-linux-build@localhost.invalid>
+Date: Fri, 4 Dec 2026 01:42:24 +0000
+Subject: [PATCH] Retarget WinUI XAML code generation for UWP
+
+---
+ src/XamlCompiler/BuildTasks/CompileXaml.cs    | 22 +++++++
+ .../BuildTasks/CompileXamlInternal.cs         | 11 ++--
+ .../Xaml/DirectUI/DirectUIXamlType.cs         | 11 ++++
+ .../CodeGenerators/CSharpAppPass1.cs          | 63 +++++++++++++++----
+ .../CodeGenerators/CSharpAppPass1.tt          | 28 +++++++++
+ .../CodeGenerators/CSharpPagePass2.cs         |  7 ++-
+ .../CodeGenerators/CSharpPagePass2.tt         |  5 +-
+ .../CodeGenerators/CSharpTypeInfoPass2.cs     | 36 ++++++-----
+ .../CodeGenerators/CSharpTypeInfoPass2.tt     | 18 +++---
+ .../CodeGenerators/CSharp_CodeGenerator.cs    |  8 +--
+ .../Xaml/XamlCompiler/TypeInfoCollector.cs    |  2 +-
+ .../Xaml/XamlCompiler/XamlProjectInfo.cs      |  2 +-
+ .../KnownStrings.cs                           | 24 ++++++-
+ 13 files changed, 186 insertions(+), 51 deletions(-)
+
+diff --git a/src/XamlCompiler/BuildTasks/CompileXaml.cs b/src/XamlCompiler/BuildTasks/CompileXaml.cs
+index 711ef8ccd..8deb0f775 100644
+--- a/src/XamlCompiler/BuildTasks/CompileXaml.cs
++++ b/src/XamlCompiler/BuildTasks/CompileXaml.cs
+@@ -120,6 +120,27 @@ namespace Microsoft.UI.Xaml.Markup.Compiler.Tasks
+ 
+         public string EnabledXamlOptionalChanges { get; set; } = string.Empty;
+         public string DisabledXamlOptionalChanges { get; set; } = string.Empty;
++
++        // Parameters passed by the Windows SDK's UWP targets
++        // (Microsoft.Windows.UI.Xaml.Common.targets). Mapped onto FeatureControlFlags or ignored.
++        public bool UsingCsWinRT { get; set; }
++        public bool EnableTypeInfoReflection { get; set; }
++        public bool EnableDefaultValidationContextGeneration { get; set; }
++        public bool EnableRequiredAndInitOnlyFeatureSupport { get; set; }
++        public bool ReduceGeneratedXamlTypeStaticInitializers { get; set; }
++        public string PlatformXmlDir { get; set; }
++        public ITaskItem[] CppWinRTLocalAssembly { get; set; }
++
++        private void MapUwpParameters()
++        {
++            var flags = new List<string>();
++            if (!string.IsNullOrEmpty(FeatureControlFlags)) flags.Add(FeatureControlFlags);
++            if (UsingCsWinRT) flags.Add("UsingCSWinRT");
++            if (EnableTypeInfoReflection) flags.Add("EnableTypeInfoReflection");
++            if (EnableDefaultValidationContextGeneration) flags.Add("EnableDefaultValidationContextGeneration");
++            if (EnableXBindDiagnostics) flags.Add("EnableXBindDiagnostics");
++            FeatureControlFlags = string.Join(";", flags);
++        }
+         #endregion
+ 
+         #region ICompileXamlOutputs backing fields
+@@ -208,6 +229,7 @@ namespace Microsoft.UI.Xaml.Markup.Compiler.Tasks
+                 }
+                 else
+                 {
++                    this.MapUwpParameters();
+                     this.PopulateWrapper(compileXamlInternal);
+                     compileXamlInternal.SaveState = SavedStateManager.Load(this.SavedStateFile);
+ 
+diff --git a/src/XamlCompiler/BuildTasks/CompileXamlInternal.cs b/src/XamlCompiler/BuildTasks/CompileXamlInternal.cs
+index 27ba898c9..6368982b1 100644
+--- a/src/XamlCompiler/BuildTasks/CompileXamlInternal.cs
++++ b/src/XamlCompiler/BuildTasks/CompileXamlInternal.cs
+@@ -3021,7 +3021,7 @@ namespace Microsoft.UI.Xaml.Markup.Compiler
+                 // Then use the XAML Default Link metadata to correct that.
+                 if (Path.IsPathRooted(fileItemSpec) || PathContainsComponent(fileItemSpec, ".."))
+                 {
+-                    relativePath = fileFullpath.Substring(projectFolderFullpath.Length + 1);
++                    relativePath = tail;
+                 }
+             }
+             return relativePath;
+@@ -3039,11 +3039,13 @@ namespace Microsoft.UI.Xaml.Markup.Compiler
+             {
+                 return false;
+             }
+-            if (!folder.EndsWith("\\"))
++            char separator = Path.DirectorySeparatorChar;
++            if (folder[folder.Length - 1] != separator && folder[folder.Length - 1] != Path.AltDirectorySeparatorChar)
+             {
+-                folder += '\\';
++                folder += separator;
+             }
+-            if (file.StartsWith(folder, StringComparison.OrdinalIgnoreCase))
++            var comparison = separator == '/' ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
++            if (file.StartsWith(folder, comparison))
+             {
+                 relativePath = file.Substring(folder.Length);
+                 return true;
+@@ -3208,6 +3210,7 @@ namespace Microsoft.UI.Xaml.Markup.Compiler
+             int line = xamlException != null ? xamlException.LineNumber : 0;
+             int column = xamlException != null ? xamlException.LinePosition : 0;
+             string message = e.Message;
++            if (Environment.GetEnvironmentVariable("UWPLB_MUXC_STACK") == "1") message = e.ToString().Replace("\n", " | ");
+ 
+             LogError(subcategory, code, null, file, line, column, 0, 0, message);
+             Log.LogDiagnosticMessage(e.StackTrace);
+diff --git a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/DirectUI/DirectUIXamlType.cs b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/DirectUI/DirectUIXamlType.cs
+index 9e86d6b65..d60c989b3 100644
+--- a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/DirectUI/DirectUIXamlType.cs
++++ b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/DirectUI/DirectUIXamlType.cs
+@@ -619,6 +619,10 @@ namespace Microsoft.UI.Xaml.Markup.Compiler.DirectUI
+             "Object", "Double", "Single", "Int16", "UInt16", "Char16", "Int32", "Int64", "UInt32", "UInt64", "Boolean", "String"
+         };
+ 
++        internal bool IsUwpPlatformXamlType =>
++            KnownNamespaces.IsUwpXaml &&
++            UnderlyingType?.FullName?.StartsWith(KnownNamespaces.Xaml + ".", StringComparison.Ordinal) == true;
++
+         protected virtual bool LookupIsCodeGenType()
+         {
+             if (this.UnderlyingType == null)
+@@ -632,6 +636,13 @@ namespace Microsoft.UI.Xaml.Markup.Compiler.DirectUI
+             }
+ 
+             string typeName = this.UnderlyingType.FullName;
++            // UWP supplies metadata for platform types. Keep a base-type entry when
++            // app or library metadata refers to one, without traversing its members.
++            if (IsUwpPlatformXamlType)
++            {
++                return false;
++            }
++
+             if (typeName.StartsWith(KnownNamespaces.WindowsFoundationPrefix))
+             {
+                 string baseName = typeName.Substring(KnownNamespaces.WindowsFoundationPrefix.Length);
+diff --git a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpAppPass1.cs b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpAppPass1.cs
+index d4954073f..56a867231 100644
+--- a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpAppPass1.cs
++++ b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpAppPass1.cs
+@@ -44,7 +44,33 @@ namespace Microsoft.UI.Xaml.Markup.Compiler.CodeGen
+ 
+ namespace ");
+             this.Write(this.ToStringHelper.ToStringWithCulture(Model.CodeInfo.ClassName.Namespace));
+-            this.Write("\r\n{\r\n    /// <summary>\r\n    /// Program class\r\n    /// </summary>\r\n#if !DISABLE_X" +
++            this.Write("\r\n{\r\n");
++            if (KnownNamespaces.IsUwpXaml)
++            {
++                this.Write($@"#if !DISABLE_XAML_GENERATED_MAIN
++    /// <summary>
++    /// Program class
++    /// </summary>
++    public static class Program
++    {{
++        {GeneratedCodeAttribute}
++        {DebuggerNonUserCodeAttribute}
++        static void Main(string[] args)
++        {{
++            {Globalize(KnownTypes.Application)}.Start((p) =>
++            {{
++                var context = new global::Windows.System.DispatcherQueueSynchronizationContext(global::Windows.System.DispatcherQueue.GetForCurrentThread());
++                global::System.Threading.SynchronizationContext.SetSynchronizationContext(context);
++                new {Model.CodeInfo.ClassName.ShortName}();
++            }});
++        }}
++    }}
++#endif
++");
++            }
++            else
++            {
++            this.Write("    /// <summary>\r\n    /// Program class\r\n    /// </summary>\r\n#if !DISABLE_X" +
+                     "AML_GENERATED_MAIN\r\n    public static class Program\r\n#else\r\n    internal static " +
+                     "class XamlGeneratedProgram\r\n#endif\r\n    {\r\n        ");
+             this.Write(this.ToStringHelper.ToStringWithCulture(GeneratedCodeAttribute));
+@@ -94,7 +120,9 @@ namespace ");
+             this.Write(this.ToStringHelper.ToStringWithCulture(Model.CodeInfo.ClassName.ShortName));
+             this.Write(".XamlGeneratedCreateApplicationInstance();\r\n#endif\r\n            });\r\n");
+   } 
+-            this.Write("        }\r\n    }\r\n\r\n    partial class ");
++            this.Write("        }\r\n    }\r\n");
++            }
++            this.Write("\r\n    partial class ");
+             this.Write(this.ToStringHelper.ToStringWithCulture(Model.CodeInfo.ClassName.ShortName));
+             this.Write(" : global::");
+             this.Write(this.ToStringHelper.ToStringWithCulture(Model.CodeInfo.BaseTypeName));
+@@ -105,6 +133,8 @@ namespace ");
+  // generator (CSharpPagePass2) only when the App declares a parameterless constructor. 
+  // Routing construction through this elidable partial keeps the Pass1 output compilable 
+  // in the intermediate assembly when the constructor is absent, making it optional. 
++            if (!KnownNamespaces.IsUwpXaml)
++            {
+             this.Write("#if DISABLE_XAML_GENERATED_MAIN\r\n        ");
+             this.Write(this.ToStringHelper.ToStringWithCulture(GeneratedCodeAttribute));
+             this.Write("\r\n        ");
+@@ -120,6 +150,7 @@ namespace ");
+         static partial void _XamlGeneratedCreateApplicationInstance();
+ #endif
+ ");
++            }
+  if((!ProjectInfo.GenerateProviderCode) && (!ProjectInfo.EnableTypeInfoReflection))
+  {
+             this.Write("        ");
+@@ -138,27 +169,33 @@ namespace ");
+             this.Write(this.ToStringHelper.ToStringWithCulture(GeneratedCodeAttribute));
+             this.Write("\r\n        ");
+             this.Write(this.ToStringHelper.ToStringWithCulture(DebuggerNonUserCodeAttribute));
+-            this.Write("\r\n        public void InitializeComponent()\r\n        {\r\n            if (_contentL" +
+-                    "oaded)\r\n                return;\r\n\r\n            _contentLoaded = true;\r\n\r\n       " +
+-                    "     global::System.Uri resourceLocator = new global::System.Uri(\"");
+-            this.Write(this.ToStringHelper.ToStringWithCulture(Model.GetLoadComponentUri(Model.CodeInfo.PriIndexName, Model.CodeInfo.BaseApparentRelativePath)));
+-            this.Write("\");\r\n            ");
+-            this.Write(this.ToStringHelper.ToStringWithCulture(Globalize(KnownTypes.Application)));
+-            this.Write(@".LoadComponent(this, resourceLocator);
+-
+-#if DEBUG && !DISABLE_XAML_GENERATED_BINDING_DEBUG_OUTPUT
++            this.Write("\r\n        public void InitializeComponent()\r\n        {\r\n            if (_contentLoaded)\r\n                return;\r\n\r\n            _contentLoaded = true;\r\n");
++            if (!KnownNamespaces.IsUwpXaml)
++            {
++                this.Write("\r\n            global::System.Uri resourceLocator = new global::System.Uri(\"");
++                this.Write(this.ToStringHelper.ToStringWithCulture(Model.GetLoadComponentUri(Model.CodeInfo.PriIndexName, Model.CodeInfo.BaseApparentRelativePath)));
++                this.Write("\");\r\n            ");
++                this.Write(this.ToStringHelper.ToStringWithCulture(Globalize(KnownTypes.Application)));
++                this.Write(".LoadComponent(this, resourceLocator);\r\n\r\n");
++            }
++            this.Write(@"#if DEBUG && !DISABLE_XAML_GENERATED_BINDING_DEBUG_OUTPUT
+             DebugSettings.BindingFailed += (sender, args) =>
+             {
+                 global::System.Diagnostics.Debug.WriteLine(args.Message);
+             };
+ #endif
+-#if DEBUG && !DISABLE_XAML_GENERATED_RESOURCE_REFERENCE_DEBUG_OUTPUT
++");
++            if (!KnownNamespaces.IsUwpXaml)
++            {
++                this.Write(@"#if DEBUG && !DISABLE_XAML_GENERATED_RESOURCE_REFERENCE_DEBUG_OUTPUT
+             DebugSettings.XamlResourceReferenceFailed  += (sender, args) =>
+             {
+                 global::System.Diagnostics.Debug.WriteLine(args.Message);
+             };
+ #endif
+-#if DEBUG && !DISABLE_XAML_GENERATED_BREAK_ON_UNHANDLED_EXCEPTION
++");
++            }
++            this.Write(@"#if DEBUG && !DISABLE_XAML_GENERATED_BREAK_ON_UNHANDLED_EXCEPTION
+             UnhandledException += (sender, e) =>
+             {
+                 if (global::System.Diagnostics.Debugger.IsAttached) global::System.Diagnostics.Debugger.Break();
+diff --git a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpAppPass1.tt b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpAppPass1.tt
+index 1a5f420ea..fd6936eb7 100644
+--- a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpAppPass1.tt
++++ b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpAppPass1.tt
+@@ -16,6 +16,27 @@
+ 
+ namespace <#=Model.CodeInfo.ClassName.Namespace#>
+ {
++<# if (KnownNamespaces.IsUwpXaml) { #>
++#if !DISABLE_XAML_GENERATED_MAIN
++    /// <summary>
++    /// Program class
++    /// </summary>
++    public static class Program
++    {
++        <#=GeneratedCodeAttribute#>
++        <#=DebuggerNonUserCodeAttribute#>
++        static void Main(string[] args)
++        {
++            <#=Globalize(KnownTypes.Application)#>.Start((p) =>
++            {
++                var context = new global::Windows.System.DispatcherQueueSynchronizationContext(global::Windows.System.DispatcherQueue.GetForCurrentThread());
++                global::System.Threading.SynchronizationContext.SetSynchronizationContext(context);
++                new <#=Model.CodeInfo.ClassName.ShortName#>();
++            });
++        }
++    }
++#endif
++<# } else { #>
+     /// <summary>
+     /// Program class
+     /// </summary>
+@@ -66,6 +87,7 @@ namespace <#=Model.CodeInfo.ClassName.Namespace#>
+ <#  } #>
+         }
+     }
++<# } #>
+ 
+     partial class <#=Model.CodeInfo.ClassName.ShortName#> : global::<#=Model.CodeInfo.BaseTypeName#>
+     {
+@@ -75,6 +97,7 @@ namespace <#=Model.CodeInfo.ClassName.Namespace#>
+ <# // generator (CSharpPagePass2) only when the App declares a parameterless constructor. #>
+ <# // Routing construction through this elidable partial keeps the Pass1 output compilable #>
+ <# // in the intermediate assembly when the constructor is absent, making it optional. #>
++<# if (!KnownNamespaces.IsUwpXaml) { #>
+ #if DISABLE_XAML_GENERATED_MAIN
+         <#=GeneratedCodeAttribute#>
+         <#=DebuggerNonUserCodeAttribute#>
+@@ -87,6 +110,7 @@ namespace <#=Model.CodeInfo.ClassName.Namespace#>
+         }
+         static partial void _XamlGeneratedCreateApplicationInstance();
+ #endif
++<# } #>
+ <# if((!ProjectInfo.GenerateProviderCode) && (!ProjectInfo.EnableTypeInfoReflection))#>
+ <# {#>
+         <#=GeneratedCodeAttribute#>
+@@ -108,22 +132,26 @@ namespace <#=Model.CodeInfo.ClassName.Namespace#>
+                 return;
+ 
+             _contentLoaded = true;
++<# if (!KnownNamespaces.IsUwpXaml) { #>
+ 
+             global::System.Uri resourceLocator = new global::System.Uri("<#=Model.GetLoadComponentUri(Model.CodeInfo.PriIndexName, Model.CodeInfo.BaseApparentRelativePath)#>");
+             <#=Globalize(KnownTypes.Application)#>.LoadComponent(this, resourceLocator);
+ 
++<# } #>
+ #if DEBUG && !DISABLE_XAML_GENERATED_BINDING_DEBUG_OUTPUT
+             DebugSettings.BindingFailed += (sender, args) =>
+             {
+                 global::System.Diagnostics.Debug.WriteLine(args.Message);
+             };
+ #endif
++<# if (!KnownNamespaces.IsUwpXaml) { #>
+ #if DEBUG && !DISABLE_XAML_GENERATED_RESOURCE_REFERENCE_DEBUG_OUTPUT
+             DebugSettings.XamlResourceReferenceFailed  += (sender, args) =>
+             {
+                 global::System.Diagnostics.Debug.WriteLine(args.Message);
+             };
+ #endif
++<# } #>
+ #if DEBUG && !DISABLE_XAML_GENERATED_BREAK_ON_UNHANDLED_EXCEPTION
+             UnhandledException += (sender, e) =>
+             {
+diff --git a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpPagePass2.cs b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpPagePass2.cs
+index 1c7d921b8..2f623f34f 100644
+--- a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpPagePass2.cs
++++ b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpPagePass2.cs
+@@ -66,7 +66,7 @@ namespace ");
+             this.Write(" : ");
+             this.Write(this.ToStringHelper.ToStringWithCulture(Globalize(Model.CodeInfo.BaseTypeName)));
+             this.Write("\r\n    {\r\n");
+-     if (hasParameterlessCtor) 
++     if (hasParameterlessCtor && !KnownNamespaces.IsUwpXaml)
+      { 
+             this.Write("#if DISABLE_XAML_GENERATED_MAIN\r\n        ");
+             this.Write(this.ToStringHelper.ToStringWithCulture(GeneratedCodeAttribute));
+@@ -87,6 +87,11 @@ namespace ");
+             this.Write(this.ToStringHelper.ToStringWithCulture(Globalize(Model.CodeInfo.BaseTypeName)));
+             this.Write(", \r\n        ");
+             this.Write(this.ToStringHelper.ToStringWithCulture(Globalize(KnownTypes.IComponentConnector)));
++            if (KnownNamespaces.IsUwpXaml)
++            {
++                this.Write(",\r\n        ");
++                this.Write(Globalize(KnownNamespaces.XamlMarkup + ".IComponentConnector2"));
++            }
+             this.Write("\r\n    {\r\n");
+       if (Model.CodeInfo.HasBindingSetters) 
+       { 
+diff --git a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpPagePass2.tt b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpPagePass2.tt
+index f6c8a0260..f95c7c9d7 100644
+--- a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpPagePass2.tt
++++ b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpPagePass2.tt
+@@ -34,7 +34,7 @@ namespace <#=Model.CodeInfo.ClassName.Namespace#>
+ <#     } #>
+     partial class <#=Model.CodeInfo.ClassName.ShortName#> : <#=Globalize(Model.CodeInfo.BaseTypeName)#>
+     {
+-<#     if (hasParameterlessCtor) #>
++<#     if (hasParameterlessCtor && !KnownNamespaces.IsUwpXaml) #>
+ <#     { #>
+ #if DISABLE_XAML_GENERATED_MAIN
+         <#=GeneratedCodeAttribute#>
+@@ -51,7 +51,8 @@ namespace <#=Model.CodeInfo.ClassName.Namespace#>
+ <# {#>
+     partial class <#=Model.CodeInfo.ClassName.ShortName#> : 
+         <#=Globalize(Model.CodeInfo.BaseTypeName)#>, 
+-        <#=Globalize(KnownTypes.IComponentConnector)#>
++        <#=Globalize(KnownTypes.IComponentConnector)#><# if (KnownNamespaces.IsUwpXaml) { #>,
++        <#=Globalize(KnownNamespaces.XamlMarkup + ".IComponentConnector2")#><# } #>
+     {
+ <#      if (Model.CodeInfo.HasBindingSetters) #>
+ <#      { #>
+diff --git a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpTypeInfoPass2.cs b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpTypeInfoPass2.cs
+index 1c6e81b94..67ac74ec8 100644
+--- a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpTypeInfoPass2.cs
++++ b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpTypeInfoPass2.cs
+@@ -358,11 +358,14 @@ using System.Diagnostics.CodeAnalysis;
+             this.Write(" ItemType { get { throw new global::System.NotImplementedException(); } }\r\n      " +
+                     "  virtual public ");
+             this.Write(this.ToStringHelper.ToStringWithCulture(Globalize(KnownTypes.IXamlType)));
+-            this.Write(" KeyType { get { throw new global::System.NotImplementedException(); } }\r\n       " +
+-                    " virtual public ");
+-            this.Write(this.ToStringHelper.ToStringWithCulture(Globalize(KnownTypes.IXamlType)));
+-            this.Write(@" BoxedType { get { throw new global::System.NotImplementedException(); } }
+-        virtual public object ActivateInstance() { throw new global::System.NotImplementedException(); }
++            this.Write(" KeyType { get { throw new global::System.NotImplementedException(); } }\r\n");
++            if (!KnownNamespaces.IsUwpXaml)
++            {
++                this.Write("        virtual public ");
++                this.Write(Globalize(KnownTypes.IXamlType));
++                this.Write(" BoxedType { get { throw new global::System.NotImplementedException(); } }\r\n");
++            }
++            this.Write(@"        virtual public object ActivateInstance() { throw new global::System.NotImplementedException(); }
+         virtual public void AddToMap(object instance, object key, object item)  { throw new global::System.NotImplementedException(); }
+         virtual public void AddToVector(object instance, object item)  { throw new global::System.NotImplementedException(); }
+         virtual public void RunInitializer()   { throw new global::System.NotImplementedException(); }
+@@ -383,7 +386,7 @@ using System.Diagnostics.CodeAnalysis;
+             this.Write("\r\n    internal partial class XamlUserType : ");
+             this.Write(this.ToStringHelper.ToStringWithCulture(Globalize(ProjectInfo.XamlTypeInfoNamespace)));
+             this.Write(".XamlSystemBaseType\r\n        , ");
+-            this.Write(this.ToStringHelper.ToStringWithCulture(Globalize(KnownTypes.IXamlType)));
++            this.Write(Globalize(KnownTypes.IXamlType) + (KnownNamespaces.IsUwpXaml ? "2" : ""));
+             this.Write("\r\n    {\r\n        ");
+             this.Write(this.ToStringHelper.ToStringWithCulture(Globalize(ProjectInfo.XamlTypeInfoNamespace)));
+             this.Write(".XamlTypeInfoProvider _provider;\r\n        ");
+@@ -421,7 +424,8 @@ using System.Diagnostics.CodeAnalysis;
+         override public bool IsBindable { get { return _isBindable; } }
+         override public bool IsReturnTypeStub { get { return _isReturnTypeStub; } }
+         override public bool IsLocalType { get { return _isLocalType; } }
+-        override public ");
++");
++            this.Write(KnownNamespaces.IsUwpXaml ? "        public " : "        override public ");
+             this.Write(this.ToStringHelper.ToStringWithCulture(Globalize(KnownTypes.IXamlType)));
+             this.Write(" BoxedType { get { return _boxedType; } }\r\n\r\n        override public ");
+             this.Write(this.ToStringHelper.ToStringWithCulture(Globalize(KnownTypes.IXamlMember)));
+@@ -434,6 +438,11 @@ using System.Diagnostics.CodeAnalysis;
+             this.Write(" KeyType\r\n        {\r\n            get { return _provider.GetXamlTypeByName(_keyTyp" +
+                     "eName); }\r\n        }\r\n\r\n        override public ");
+             this.Write(this.ToStringHelper.ToStringWithCulture(Globalize(KnownTypes.IXamlMember)));
++            string enumIntegerType = KnownNamespaces.IsUwpXaml ? "int" : "long";
++            string enumConversion = KnownNamespaces.IsUwpXaml ? "ToInt32" : "ToInt64";
++            string enumResult = KnownNamespaces.IsUwpXaml
++                ? "value"
++                : "global::System.Convert.ChangeType(value, global::System.Enum.GetUnderlyingType(this.UnderlyingType))";
+             this.Write(" GetMember(string name)\r\n        {\r\n            if (_memberNames == null)\r\n      " +
+                     "      {\r\n                return null;\r\n            }\r\n            string longNam" +
+                     "e;\r\n            if (_memberNames.TryGetValue(name, out longName))\r\n            {" +
+@@ -450,16 +459,16 @@ using System.Diagnostics.CodeAnalysis;
+                     "oxedType.CreateFromString(input));\r\n            }\r\n\r\n            if (CreateFromS" +
+                     "tringMethod != null)\r\n            {\r\n                return this.CreateFromStrin" +
+                     "gMethod(input);\r\n            }\r\n            else if (_enumValues != null)\r\n     " +
+-                    "       {\r\n                long value = 0;\r\n\r\n                string[] valueParts" +
++                    "       {\r\n                " + enumIntegerType + " value = 0;\r\n\r\n                string[] valueParts" +
+                     " = input.Split(\',\');\r\n\r\n                foreach (string valuePart in valueParts)" +
+                     " \r\n                {\r\n                    object partValue;\r\n                   " +
+-                    " long enumFieldValue = 0;\r\n                    try\r\n                    {\r\n     " +
++                    " " + enumIntegerType + " enumFieldValue = 0;\r\n                    try\r\n                    {\r\n     " +
+                     "                   if (_enumValues.TryGetValue(valuePart.Trim(), out partValue))" +
+                     "\r\n                        {\r\n                            enumFieldValue = global" +
+-                    "::System.Convert.ToInt64(partValue);\r\n                        }\r\n               " +
++                    "::System.Convert." + enumConversion + "(partValue);\r\n                        }\r\n               " +
+                     "         else\r\n                        {\r\n                            try\r\n     " +
+                     "                       {\r\n                                enumFieldValue = globa" +
+-                    "l::System.Convert.ToInt64(valuePart.Trim());\r\n                            }\r\n   " +
++                    "l::System.Convert." + enumConversion + "(valuePart.Trim());\r\n                            }\r\n   " +
+                     "                         catch( global::System.FormatException )\r\n              " +
+                     "              {\r\n                                foreach( string key in _enumVal" +
+                     "ues.Keys )\r\n                                {\r\n                                 " +
+@@ -467,15 +476,14 @@ using System.Diagnostics.CodeAnalysis;
+                     "inalIgnoreCase) == 0 )\r\n                                    {\r\n                 " +
+                     "                       if( _enumValues.TryGetValue(key.Trim(), out partValue) )\r" +
+                     "\n                                        {\r\n                                    " +
+-                    "        enumFieldValue = global::System.Convert.ToInt64(partValue);\r\n           " +
++                    "        enumFieldValue = global::System.Convert." + enumConversion + "(partValue);\r\n           " +
+                     "                                 break;\r\n                                       " +
+                     " }\r\n                                    }\r\n                                }\r\n  " +
+                     "                          }\r\n                        }\r\n                        " +
+                     "value |= enumFieldValue; \r\n                    }\r\n                    catch( glo" +
+                     "bal::System.FormatException )\r\n                    {\r\n                        th" +
+                     "row new global::System.ArgumentException(input, FullName);\r\n                    " +
+-                    "}\r\n                }\r\n\r\n                return global::System.Convert.ChangeType" +
+-                    "(value, global::System.Enum.GetUnderlyingType(this.UnderlyingType));\r\n          " +
++                    "}\r\n                }\r\n\r\n                return " + enumResult + ";\r\n          " +
+                     "  }\r\n            throw new global::System.ArgumentException(input, FullName);\r\n " +
+                     "       }\r\n\r\n        // --- End of Interface methods\r\n\r\n        public Activator " +
+                     "Activator { get; set; }\r\n        public StaticInitializer StaticInitializer { ge" +
+diff --git a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpTypeInfoPass2.tt b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpTypeInfoPass2.tt
+index 294a88428..989e9726f 100644
+--- a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpTypeInfoPass2.tt
++++ b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharpTypeInfoPass2.tt
+@@ -321,7 +321,9 @@ namespace <#=ProjectInfo.XamlTypeInfoNamespace#>
+         virtual public bool IsLocalType { get { throw new global::System.NotImplementedException(); } }
+         virtual public <#=Globalize(KnownTypes.IXamlType)#> ItemType { get { throw new global::System.NotImplementedException(); } }
+         virtual public <#=Globalize(KnownTypes.IXamlType)#> KeyType { get { throw new global::System.NotImplementedException(); } }
++<# if (!KnownNamespaces.IsUwpXaml) { #>
+         virtual public <#=Globalize(KnownTypes.IXamlType)#> BoxedType { get { throw new global::System.NotImplementedException(); } }
++<# } #>
+         virtual public object ActivateInstance() { throw new global::System.NotImplementedException(); }
+         virtual public void AddToMap(object instance, object key, object item)  { throw new global::System.NotImplementedException(); }
+         virtual public void AddToVector(object instance, object item)  { throw new global::System.NotImplementedException(); }
+@@ -339,7 +341,7 @@ namespace <#=ProjectInfo.XamlTypeInfoNamespace#>
+     <#=GeneratedCodeAttribute#>
+     <#=DebuggerNonUserCodeAttribute#>
+     internal partial class XamlUserType : <#=Globalize(ProjectInfo.XamlTypeInfoNamespace)#>.XamlSystemBaseType
+-        , <#=Globalize(KnownTypes.IXamlType)#>
++        , <#=Globalize(KnownTypes.IXamlType) + (KnownNamespaces.IsUwpXaml ? "2" : "")#>
+     {
+         <#=Globalize(ProjectInfo.XamlTypeInfoNamespace)#>.XamlTypeInfoProvider _provider;
+         <#=Globalize(KnownTypes.IXamlType)#> _baseType;
+@@ -375,7 +377,7 @@ namespace <#=ProjectInfo.XamlTypeInfoNamespace#>
+         override public bool IsBindable { get { return _isBindable; } }
+         override public bool IsReturnTypeStub { get { return _isReturnTypeStub; } }
+         override public bool IsLocalType { get { return _isLocalType; } }
+-        override public <#=Globalize(KnownTypes.IXamlType)#> BoxedType { get { return _boxedType; } }
++        <#=KnownNamespaces.IsUwpXaml ? "public" : "override public"#> <#=Globalize(KnownTypes.IXamlType)#> BoxedType { get { return _boxedType; } }
+ 
+         override public <#=Globalize(KnownTypes.IXamlMember)#> ContentProperty
+         {
+@@ -439,25 +441,25 @@ namespace <#=ProjectInfo.XamlTypeInfoNamespace#>
+             }
+             else if (_enumValues != null)
+             {
+-                long value = 0;
++                <#=KnownNamespaces.IsUwpXaml ? "int" : "long"#> value = 0;
+ 
+                 string[] valueParts = input.Split(',');
+ 
+                 foreach (string valuePart in valueParts) 
+                 {
+                     object partValue;
+-                    long enumFieldValue = 0;
++                    <#=KnownNamespaces.IsUwpXaml ? "int" : "long"#> enumFieldValue = 0;
+                     try
+                     {
+                         if (_enumValues.TryGetValue(valuePart.Trim(), out partValue))
+                         {
+-                            enumFieldValue = global::System.Convert.ToInt64(partValue);
++                            enumFieldValue = global::System.Convert.<#=KnownNamespaces.IsUwpXaml ? "ToInt32" : "ToInt64"#>(partValue);
+                         }
+                         else
+                         {
+                             try
+                             {
+-                                enumFieldValue = global::System.Convert.ToInt64(valuePart.Trim());
++                                enumFieldValue = global::System.Convert.<#=KnownNamespaces.IsUwpXaml ? "ToInt32" : "ToInt64"#>(valuePart.Trim());
+                             }
+                             catch( global::System.FormatException )
+                             {
+@@ -467,7 +469,7 @@ namespace <#=ProjectInfo.XamlTypeInfoNamespace#>
+                                     {
+                                         if( _enumValues.TryGetValue(key.Trim(), out partValue) )
+                                         {
+-                                            enumFieldValue = global::System.Convert.ToInt64(partValue);
++                                            enumFieldValue = global::System.Convert.<#=KnownNamespaces.IsUwpXaml ? "ToInt32" : "ToInt64"#>(partValue);
+                                             break;
+                                         }
+                                     }
+@@ -482,7 +484,7 @@ namespace <#=ProjectInfo.XamlTypeInfoNamespace#>
+                     }
+                 }
+ 
+-                return global::System.Convert.ChangeType(value, global::System.Enum.GetUnderlyingType(this.UnderlyingType));
++                return <#=KnownNamespaces.IsUwpXaml ? "value" : "global::System.Convert.ChangeType(value, global::System.Enum.GetUnderlyingType(this.UnderlyingType))"#>;
+             }
+             throw new global::System.ArgumentException(input, FullName);
+         }
+diff --git a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharp_CodeGenerator.cs b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharp_CodeGenerator.cs
+index 6a88728a9..5616ab7ed 100644
+--- a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharp_CodeGenerator.cs
++++ b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/CodeGenerators/CSharp_CodeGenerator.cs
+@@ -54,7 +54,7 @@ namespace Microsoft.UI.Xaml.Markup.Compiler.CodeGen
+             }
+             else
+             {
+-                return $"Microsoft.UI.Xaml.Data.{objectType}";
++                return $"{KnownNamespaces.XamlData}.{objectType}";
+             }
+         }
+ 
+@@ -125,7 +125,7 @@ namespace Microsoft.UI.Xaml.Markup.Compiler.CodeGen
+ 
+             if (step.ValueType.ImplementsXamlINotifyPropertyChanged())
+             {
+-                return Globalize("Microsoft.UI.Xaml.Data.PropertyChangedEventArgs");
++                return Globalize(KnownNamespaces.XamlData + ".PropertyChangedEventArgs");
+             }
+             else
+             {
+@@ -164,7 +164,7 @@ namespace Microsoft.UI.Xaml.Markup.Compiler.CodeGen
+ 
+             if (step.ValueType.ImplementsXamlINotifyDataErrorInfo())
+             {
+-                return Globalize("Microsoft.UI.Xaml.Data.DataErrorsChangedEventArgs");
++                return Globalize(KnownNamespaces.XamlData + ".DataErrorsChangedEventArgs");
+             }
+             else
+             {
+@@ -203,7 +203,7 @@ namespace Microsoft.UI.Xaml.Markup.Compiler.CodeGen
+ 
+             if (step.ValueType.ImplementsXamlINotifyCollectionChanged())
+             {
+-                return Globalize("Microsoft.UI.Xaml.Interop.NotifyCollectionChangedEventArgs");
++                return Globalize(KnownNamespaces.XamlInterop + ".NotifyCollectionChangedEventArgs");
+             }
+             else
+             {
+diff --git a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/TypeInfoCollector.cs b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/TypeInfoCollector.cs
+index cd47fdc7c..2b75b570f 100644
+--- a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/TypeInfoCollector.cs
++++ b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/TypeInfoCollector.cs
+@@ -120,7 +120,7 @@ namespace Microsoft.UI.Xaml.Markup.Compiler
+                             if (!String.IsNullOrEmpty(typeName))
+                             {
+                                 XamlType propertyValueType = domObject.ResolveXmlName(typeName);
+-                                if (propertyValueType != null)
++                                if (propertyValueType != null && !(propertyValueType is DirectUIXamlType { IsUwpPlatformXamlType: true }))
+                                 {
+                                     _schemaInfo.AddTypeAndProperties(propertyValueType);
+                                 }
+diff --git a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/XamlProjectInfo.cs b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/XamlProjectInfo.cs
+index 0b9eadef1..0b64be413 100644
+--- a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/XamlProjectInfo.cs
++++ b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XamlCompiler/XamlProjectInfo.cs
+@@ -111,7 +111,7 @@ namespace Microsoft.UI.Xaml.Markup.Compiler
+         {
+             get
+             {
+-                return "Microsoft.UI.Xaml.Markup";
++                return KnownNamespaces.XamlMarkup;
+             }
+         }
+ 
+diff --git a/src/XamlCompiler/Microsoft.UI.Xaml.Markup.Compiler.Core/KnownStrings.cs b/src/XamlCompiler/Microsoft.UI.Xaml.Markup.Compiler.Core/KnownStrings.cs
+index 4eaefd0f6..ea9670bef 100644
+--- a/src/XamlCompiler/Microsoft.UI.Xaml.Markup.Compiler.Core/KnownStrings.cs
++++ b/src/XamlCompiler/Microsoft.UI.Xaml.Markup.Compiler.Core/KnownStrings.cs
+@@ -22,7 +22,18 @@ namespace Microsoft.UI.Xaml.Markup.Compiler
+         public const string WindowsFoundationCollections = "Windows.Foundation.Collections";
+         public const string WindowsUI = "Windows.UI";
+         public const string Text = "Windows.UI.Text";
+-        public const string Xaml = "Microsoft.UI.Xaml"; // change to Microsoft.UI.Xaml to compile using the MUX namespace
++        public const bool IsUwpXaml =
++#if UWP_XAML
++            true;
++#else
++            false;
++#endif
++        public const string Xaml =
++#if UWP_XAML
++            "Windows.UI.Xaml";
++#else
++            "Microsoft.UI.Xaml";
++#endif // change to Microsoft.UI.Xaml to compile using the MUX namespace
+         public const string XamlAutomation = Xaml + ".Automation";
+         public const string XamlAutomationPeers = XamlAutomation + ".Peers";
+         public const string XamlAutomationProvider = XamlAutomation + ".Provider";
+@@ -216,8 +227,15 @@ namespace Microsoft.UI.Xaml.Markup.Compiler
+         public const string SemiColonAssemblyEquals = ";assembly=";
+         public const string DeprecatedAttributeDefaultMessage = "Deprecated";
+         public const string ObsoleteAttributeDefaultMessage = "Obsolete";
+-        public const string PlatformAssemblySentinelType = "Windows.Foundation.HResult";
+-        public const string WinUIAssemblySentinelType = "Microsoft.UI.Xaml.DependencyObject";
++        public const string PlatformAssemblySentinelType =
++#if UWP_XAML
++            // CsWinRT's Microsoft.Windows.SDK.NET.dll has no Windows.Foundation.HResult; it holds the
++            // Windows.UI.Xaml.Markup attributes that UWP XAML needs from the platform assembly.
++            "Windows.UI.Xaml.Markup.ContentPropertyAttribute";
++#else
++            "Windows.Foundation.HResult";
++#endif
++        public const string WinUIAssemblySentinelType = KnownNamespaces.Xaml + ".DependencyObject";
+ 
+         public const string MsCorLib = "mscorlib";
+ 

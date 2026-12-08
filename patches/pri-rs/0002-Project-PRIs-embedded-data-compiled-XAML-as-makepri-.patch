@@ -1,0 +1,1598 @@
+From 93eb2f2d997842e172ee72ca7ae944bdff7e3115 Mon Sep 17 00:00:00 2001
+From: uwp-linux-build <uwp-linux-build@localhost.invalid>
+Date: Fri, 4 Dec 2026 03:29:22 +0000
+Subject: [PATCH] Project PRIs: embedded data (compiled XAML) as makepri writes
+ them; extract, compare
+
+pri new --embed <dir> [--order <file>] [--default-scale <n>] writes the project PRI MSBuild's
+makepri writes: files under --embed as EmbeddedData, items and scopes numbered in makepri's
+resfile order, one data section per qualifier set, small/large data items as MRT Core's
+DataItemsSectionBuilder. Given makepri's item order it rebuilds a makepri resources.pri
+with 44 embedded XBF byte for byte. Without the new options, pri new is unchanged.
+
+pri extract writes embedded values out; pri compare checks two PRIs' resources match.
+pri dump lists embedded data by length and CRC-32 instead of raw bytes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ README.md        |  11 +
+ docs/format.md   |  21 ++
+ src/build.rs     |  65 ++---
+ src/lib.rs       |   3 +
+ src/listing.rs   | 115 ++++++++-
+ src/main.rs      | 208 ++++++++++++++-
+ src/project.rs   | 658 +++++++++++++++++++++++++++++++++++++++++++++++
+ tests/project.rs | 263 +++++++++++++++++++
+ 8 files changed, 1307 insertions(+), 37 deletions(-)
+ create mode 100644 src/project.rs
+ create mode 100644 tests/project.rs
+
+diff --git a/README.md b/README.md
+index 6744254..0f5300b 100644
+--- a/README.md
++++ b/README.md
+@@ -27,8 +27,11 @@ It isn't on crates.io yet.
+ 
+ ```sh
+ pri new <layout> [--name <Identity Name>] [--out <file>] [--index <dir>]...
++        [--embed <dir>] [--order <file>] [--default-scale <n>]
+ pri dump <file.pri>
++pri extract <file.pri> <out dir>
+ pri roundtrip <file.pri>...
++pri compare <a.pri> <b.pri>
+ ```
+ 
+ - `new` indexes the layout's `Assets` folder (or each `--index` folder) and writes
+@@ -39,6 +42,14 @@ pri roundtrip <file.pri>...
+ - `dump` prints every section, the names with their full paths, each item's candidates as
+   qualifier strings, and the schema checksum computed against the stored one.
+ - `roundtrip` reads each file, writes it back and compares the bytes.
++- `--embed`, `--order` or `--default-scale` make `new` write a project PRI the way MSBuild's
++  makepri does for an app (docs/format.md, "Project PRIs"): the files under `--embed`
++  (compiled XAML, `.xbf`) become embedded data named by their path inside it, items are
++  numbered in the `--order` list's order, and each qualifier set gets its own data section.
++  Given makepri's item order, it rebuilt a makepri `resources.pri` with 44 embedded XBF byte
++  for byte.
++- `extract` writes every embedded value out as a file; `compare` checks two PRIs hold the
++  same items and candidates (qualifiers, value types, bytes), whatever their layout.
+ 
+ A typical packing step, before `makemsix pack`:
+ 
+diff --git a/docs/format.md b/docs/format.md
+index ba32e25..014c824 100644
+--- a/docs/format.md
++++ b/docs/format.md
+@@ -130,3 +130,24 @@ value, whose own section the candidate's section index names.
+   round-trip with the model above, but aren't described here yet.
+ - `[def_file_lstx]` (file lists with an ASCII pool), `[def_file_info]`, and maps whose flags
+   ask for 10-byte candidates: none of the files we have hold one.
++
++
++## Project PRIs
++
++What MSBuild's `GenerateProjectPriFile` (makepri, with compiled XAML embedded by the
++`EmbedFiles` indexer) writes for an app, as read off one such file and MRT Core's builders
++(`DataItemOrchestrator.cpp`, `DataSectionBuilder.cpp`). `pri new --embed` reproduces it.
++
++- Items and scopes are numbered in the order makepri meets the files (its resfiles order, not
++  derivable from the layout); the node tree is still laid out sorted, scope by scope. Scope 1
++  is `Files`.
++- Qualifiers, qualifier sets and decisions are made item by item, each item's files in name
++  order; the map lists candidates in the usual order. The index table opens with `0`
++  (decision 1's neutral set), then the sets' and decisions' runs.
++- Every qualifier set has its own `[mrm_dataitem]` section, in set order from section 4 on,
++  the neutral set first. The descriptor's flags are 2 and its tail pads it to 8 bytes.
++- A value is small while it ends within 0x7FFF bytes of its section's small block (each
++  starting on 4), large otherwise; a section lists its small values, then its large ones.
++- Embedded data is value type 2, layout files AsciiPath (5) with a NUL.
++- Scale fallbacks follow the default scale `d`: `250 + 500 v / d` below it, `1000 - 250 (v -
++  d) / d` up to `2d`, 437 at `4d` (floored).
+diff --git a/src/build.rs b/src/build.rs
+index ce1cc0f..4617d95 100644
+--- a/src/build.rs
++++ b/src/build.rs
+@@ -26,11 +26,11 @@ impl fmt::Display for BuildError {
+ 
+ impl std::error::Error for BuildError {}
+ 
+-fn err<T>(what: impl Into<String>) -> Result<T, BuildError> {
++pub(crate) fn err<T>(what: impl Into<String>) -> Result<T, BuildError> {
+     Err(BuildError { what: what.into() })
+ }
+ 
+-fn fit(n: usize, what: &str) -> Result<u16, BuildError> {
++pub(crate) fn fit(n: usize, what: &str) -> Result<u16, BuildError> {
+     u16::try_from(n).or_else(|_| err(format!("{what} ({n}) doesn't fit 16 bits")))
+ }
+ 
+@@ -38,15 +38,15 @@ fn fit(n: usize, what: &str) -> Result<u16, BuildError> {
+ pub const DEFAULT_INDEX: &str = "Assets";
+ 
+ /// Qualifier types, by their number in `[mrm_decn_info]`.
+-const CONTRAST: u16 = 1;
+-const SCALE: u16 = 2;
+-const TARGET_SIZE: u16 = 4;
+-const THEME: u16 = 6;
+-const ALTERNATE_FORM: u16 = 7;
++pub(crate) const CONTRAST: u16 = 1;
++pub(crate) const SCALE: u16 = 2;
++pub(crate) const TARGET_SIZE: u16 = 4;
++pub(crate) const THEME: u16 = 6;
++pub(crate) const ALTERNATE_FORM: u16 = 7;
+ 
+ /// File-name qualifier -> (type, priority), highest priority first. The priorities are the ones
+ /// Windows' own packages carry (a census of their files, docs/format.md).
+-const QUALIFIERS: [(&str, u16, u16); 6] = [
++pub(crate) const QUALIFIERS: [(&str, u16, u16); 6] = [
+     ("contrast", CONTRAST, 400),
+     ("theme", THEME, 350),
+     ("targetsize", TARGET_SIZE, 300),
+@@ -57,7 +57,7 @@ const QUALIFIERS: [(&str, u16, u16); 6] = [
+ 
+ /// Scale's fallback scores when the default scale is 100, as Windows' own packages carry them
+ /// (a census of their files, docs/format.md): 1000 at the default, less the further away.
+-const SCALE_FALLBACK: [(u32, u16); 8] = [
++pub(crate) const SCALE_FALLBACK: [(u32, u16); 8] = [
+     (80, 650),
+     (100, 1000),
+     (125, 937),
+@@ -69,34 +69,34 @@ const SCALE_FALLBACK: [(u32, u16); 8] = [
+ ];
+ 
+ /// The target size that is a package's default, and so scores best.
+-const DEFAULT_TARGET_SIZE: &str = "256";
++pub(crate) const DEFAULT_TARGET_SIZE: &str = "256";
+ /// Fallback score of every value of a qualifier that has no default but one (the same census).
+-const BEST_SCORE: u16 = 1000;
+-const OTHER_TARGET_SIZE_SCORE: u16 = 500;
++pub(crate) const BEST_SCORE: u16 = 1000;
++pub(crate) const OTHER_TARGET_SIZE_SCORE: u16 = 500;
+ 
+ /// The value type of an ASCII path, and where data items sit in the file.
+-const ASCII_PATH: u8 = 5;
+-const DATA_ITEM_SECTION: u16 = 4;
+-const SCHEMA_SECTION: u16 = 2;
+-const DECN_SECTION: u16 = 0;
+-const MAP_SECTION: u16 = 3;
++pub(crate) const ASCII_PATH: u8 = 5;
++pub(crate) const DATA_ITEM_SECTION: u16 = 4;
++pub(crate) const SCHEMA_SECTION: u16 = 2;
++pub(crate) const DECN_SECTION: u16 = 0;
++pub(crate) const MAP_SECTION: u16 = 3;
+ /// The seven value types a map lists (data items, `(4, i)`), as Windows' files do.
+-const MAP_TYPES: u32 = 7;
++pub(crate) const MAP_TYPES: u32 = 7;
+ /// Windows' hierarchical names: items live under this root scope.
+-const ROOT_SCOPE: &str = "Files";
++pub(crate) const ROOT_SCOPE: &str = "Files";
+ /// The longest name a node record can hold.
+ const MAX_NAME_LEN: usize = 255;
+ 
+ /// One qualifier of a file name: its type, priority and UPPERCASE value.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+-struct Qual {
+-    qtype: u16,
+-    priority: u16,
+-    value: String,
++pub(crate) struct Qual {
++    pub(crate) qtype: u16,
++    pub(crate) priority: u16,
++    pub(crate) value: String,
+ }
+ 
+ /// The fallback score of a value, or `None` for a scale we have no score for.
+-fn fallback(qtype: u16, value: &str) -> Option<u16> {
++pub(crate) fn fallback(qtype: u16, value: &str) -> Option<u16> {
+     match qtype {
+         TARGET_SIZE => Some(if value == DEFAULT_TARGET_SIZE {
+             BEST_SCORE
+@@ -115,7 +115,7 @@ fn fallback(qtype: u16, value: &str) -> Option<u16> {
+ 
+ /// `X.targetsize-24_altform-unplated.png` -> (`X.png`, its qualifiers, highest priority first).
+ /// A name whose second-to-last dot part isn't a list of `name-value` is no qualifiers at all.
+-fn split_qualifiers(file: &str) -> Result<(String, Vec<Qual>), BuildError> {
++pub(crate) fn split_qualifiers(file: &str) -> Result<(String, Vec<Qual>), BuildError> {
+     let parts: Vec<&str> = file.split('.').collect();
+     if parts.len() < 3 {
+         return Ok((file.to_string(), Vec::new()));
+@@ -163,7 +163,7 @@ fn split_qualifiers(file: &str) -> Result<(String, Vec<Qual>), BuildError> {
+ 
+ /// makepri's candidate order, descending in this key: by qualifier priority, highest first;
+ /// within one, values in descending string order and an absent qualifier after every value.
+-fn order_key(quals: &[Qual]) -> Vec<Option<&str>> {
++pub(crate) fn order_key(quals: &[Qual]) -> Vec<Option<&str>> {
+     let mut priorities: Vec<u16> = QUALIFIERS.iter().map(|q| q.2).collect();
+     priorities.sort_unstable_by(|a, b| b.cmp(a));
+     priorities.dedup();
+@@ -179,7 +179,7 @@ fn order_key(quals: &[Qual]) -> Vec<Option<&str>> {
+ }
+ 
+ /// A scope of the names tree, children by name.
+-enum Entry {
++pub(crate) enum Entry {
+     Scope(BTreeMap<String, Entry>),
+     Item,
+ }
+@@ -199,7 +199,12 @@ struct Layout {
+     item_paths: Vec<String>,
+ }
+ 
+-fn new_node(name: &str, parent: u16, is_scope: bool, index: u16) -> Result<Node, BuildError> {
++pub(crate) fn new_node(
++    name: &str,
++    parent: u16,
++    is_scope: bool,
++    index: u16,
++) -> Result<Node, BuildError> {
+     if name.chars().count() > MAX_NAME_LEN {
+         return err(format!("the name \"{name}\" is longer than {MAX_NAME_LEN}"));
+     }
+@@ -270,7 +275,7 @@ impl Layout {
+ }
+ 
+ /// Checks a layout-relative path and splits it into its directories and file name.
+-fn split_path(file: &str) -> Result<(Vec<&str>, &str), BuildError> {
++pub(crate) fn split_path(file: &str) -> Result<(Vec<&str>, &str), BuildError> {
+     let mut parts: Vec<&str> = file.split('/').collect();
+     if parts
+         .iter()
+@@ -686,7 +691,7 @@ pub fn scan(
+     Ok(files)
+ }
+ 
+-fn walk(
++pub(crate) fn walk(
+     dir: &Path,
+     rel: &str,
+     exclude: Option<&Path>,
+diff --git a/src/lib.rs b/src/lib.rs
+index d56406e..4c37cae 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -9,12 +9,15 @@
+ mod build;
+ mod crc;
+ mod listing;
++mod project;
+ mod read;
+ mod write;
+ 
+ use std::fmt;
+ 
+ pub use build::{build, build_layout, identity_name, scan, BuildError, DEFAULT_INDEX};
++pub use listing::{candidates, ResolvedCandidate, EMBEDDED_DATA};
++pub use project::{build_project, item_path, order_sources, ProjectOptions, Source, SourceValue};
+ pub use read::read;
+ pub use write::{write, WriteError};
+ 
+diff --git a/src/listing.rs b/src/listing.rs
+index bcf502d..8183dd9 100644
+--- a/src/listing.rs
++++ b/src/listing.rs
+@@ -62,8 +62,45 @@ fn set_text(dn: &DecnInfo, set: usize) -> Result<String, Error> {
+     })
+ }
+ 
+-/// A candidate's value: a data item's string as ASCII, one replacement character per other byte.
+-fn value_text(pri: &Pri, c: &Candidate) -> Result<String, Error> {
++/// The value type of embedded data (MRT Core's `ResourceValueType::EmbeddedData`).
++pub const EMBEDDED_DATA: u32 = 2;
++
++/// The value type a candidate's type index stands for in its map.
++fn value_type(rm: &ResMap, c: &Candidate) -> Option<u32> {
++    let i = match c {
++        Candidate::Ref { value_type, .. } | Candidate::Embedded { value_type, .. } => *value_type,
++    };
++    rm.types.get(i as usize).map(|t| t.1)
++}
++
++/// A candidate's bytes, when they live in a data item section of this file.
++fn value_bytes<'a>(pri: &'a Pri, c: &Candidate) -> Option<&'a [u8]> {
++    match c {
++        Candidate::Ref {
++            file: 0,
++            item,
++            section,
++            ..
++        } => match pri.sections.get(*section as usize).map(|s| &s.body) {
++            Some(Body::Data(d)) => d.values().get(*item as usize).copied(),
++            _ => None,
++        },
++        _ => None,
++    }
++}
++
++/// A candidate's value: embedded data by its length and CRC-32, a data item's string as ASCII,
++/// one replacement character per other byte.
++fn value_text(pri: &Pri, rm: &ResMap, c: &Candidate) -> Result<String, Error> {
++    if value_type(rm, c) == Some(EMBEDDED_DATA) {
++        if let Some(v) = value_bytes(pri, c) {
++            return Ok(format!(
++                "data {} bytes crc32 {:08x}",
++                v.len(),
++                crate::crc::crc32(0, v)
++            ));
++        }
++    }
+     match c {
+         Candidate::Ref {
+             file,
+@@ -145,7 +182,7 @@ fn map_listing(pri: &Pri, rm: &ResMap, out: &mut String) -> Result<(), Error> {
+                     out,
+                     "    {} -> {}",
+                     set_text(dn, si as usize)?,
+-                    value_text(pri, c)?
++                    value_text(pri, rm, c)?
+                 );
+             }
+         }
+@@ -153,6 +190,78 @@ fn map_listing(pri: &Pri, rm: &ResMap, out: &mut String) -> Result<(), Error> {
+     Ok(())
+ }
+ 
++/// One candidate of an item, resolved: the item's full name (`Files/App.xbf`), the qualifier
++/// set as `listing` prints it, the value type and, when this file holds them, the bytes.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct ResolvedCandidate {
++    pub name: String,
++    pub qualifiers: String,
++    pub value_type: Option<u32>,
++    pub bytes: Option<Vec<u8>>,
++}
++
++fn map_candidates(pri: &Pri, rm: &ResMap, out: &mut Vec<ResolvedCandidate>) -> Result<(), Error> {
++    let hs = schema_at(pri, rm.schema_section)?;
++    let dn = decn_at(pri, rm.decn_section)?;
++    let names = hs.full_names();
++    let item_node: HashMap<u16, usize> = hs
++        .nodes
++        .iter()
++        .enumerate()
++        .filter(|(_, n)| !n.is_scope)
++        .map(|(i, n)| (n.index, i))
++        .collect();
++    for &(first_item, gi) in &rm.item_to_group {
++        let (n, first_info) = match rm.groups.get(gi as usize) {
++            Some(&(n, f)) => (n as usize, f as usize),
++            None => (1, gi as usize - rm.groups.len()),
++        };
++        for k in 0..n {
++            let item = (first_item as usize).checked_add(k);
++            let &(dec, first_cand) = first_info
++                .checked_add(k)
++                .and_then(|i| rm.infos.get(i))
++                .ok_or_else(|| bad(format!("info {first_info} + {k}")))?;
++            let node = item
++                .and_then(|i| u16::try_from(i).ok())
++                .and_then(|i| item_node.get(&i))
++                .ok_or_else(|| bad(format!("a node for item {first_item} + {k}")))?;
++            let &(f, nsets) = dn
++                .decisions
++                .get(dec as usize)
++                .ok_or_else(|| bad(format!("decision {dec}")))?;
++            let sets = dn
++                .index_table
++                .get(f as usize..f as usize + nsets as usize)
++                .ok_or_else(|| bad(format!("index table run for decision {dec}")))?;
++            for (j, &si) in sets.iter().enumerate() {
++                let c = (first_cand as usize)
++                    .checked_add(j)
++                    .and_then(|i| rm.candidates.get(i))
++                    .ok_or_else(|| bad(format!("candidate {first_cand} + {j}")))?;
++                out.push(ResolvedCandidate {
++                    name: names[*node].clone(),
++                    qualifiers: set_text(dn, si as usize)?,
++                    value_type: value_type(rm, c),
++                    bytes: value_bytes(pri, c).map(<[u8]>::to_vec),
++                });
++            }
++        }
++    }
++    Ok(())
++}
++
++/// Every candidate of every map's items, in file order.
++pub fn candidates(pri: &Pri) -> Result<Vec<ResolvedCandidate>, Error> {
++    let mut out = Vec::new();
++    for s in &pri.sections {
++        if let Body::Map(rm) = &s.body {
++            map_candidates(pri, rm, &mut out)?;
++        }
++    }
++    Ok(out)
++}
++
+ pub fn listing(pri: &Pri) -> Result<String, Error> {
+     let mut out = String::new();
+     for s in &pri.sections {
+diff --git a/src/main.rs b/src/main.rs
+index ba8dae4..404535c 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -10,13 +10,24 @@ use pri::{Body, Candidate, Pri, Section};
+ 
+ const USAGE: &str =
+     "usage: pri new <layout> [--name <Identity Name>] [--out <file>] [--index <dir>]...
++               [--embed <dir>] [--order <file>] [--default-scale <n>]
+        pri dump <file.pri>
++       pri extract <file.pri> <out dir>
+        pri roundtrip <file.pri>...
++       pri compare <a.pri> <b.pri>
+ 
+ new      indexes the layout's Assets folder (or each --index folder) into <layout>/resources.pri;
+-         without --name, the name is the Identity Name of <layout>/AppxManifest.xml
++         without --name, the name is the Identity Name of <layout>/AppxManifest.xml.
++         --embed, --order or --default-scale write a project PRI as MSBuild's makepri does:
++         the files under --embed are embedded as data (compiled XAML), named by their path
++         inside it; --order lists file or item paths, one per line, in makepri's item order
++         (the rest follow by path); --default-scale is the scale that scores best (200)
+ dump     prints every section, the names and each item's candidates
+-roundtrip  reads, writes and compares each file, byte for byte";
++extract  writes every embedded value to <out dir>/<item path> (Files/ left out); a candidate
++         with qualifiers gets them appended in brackets
++roundtrip  reads, writes and compares each file, byte for byte
++compare  compares two PRIs' resources whatever their layout: the same item names, each with
++         the same candidates (qualifiers, value type and value bytes); exit 1 if they differ";
+ /// Byte runs longer than this are printed abbreviated.
+ const HEX_LIMIT: usize = 48;
+ 
+@@ -24,6 +35,8 @@ fn main() -> ExitCode {
+     let args: Vec<String> = std::env::args().skip(1).collect();
+     match args.as_slice() {
+         [cmd, path] if cmd == "dump" => dump_file(path),
++        [cmd, path, out] if cmd == "extract" => extract(path, Path::new(out)),
++        [cmd, a, b] if cmd == "compare" => compare(a, b),
+         [cmd, args @ ..] if cmd == "new" => new(args),
+         [cmd, paths @ ..] if cmd == "roundtrip" && !paths.is_empty() => roundtrip(paths),
+         _ => {
+@@ -38,12 +51,18 @@ fn new(args: &[String]) -> ExitCode {
+     let mut layout = None;
+     let mut name = None;
+     let mut out = None;
++    let mut embed = None;
++    let mut order = None;
++    let mut scale = None;
+     let mut index = Vec::new();
+     let mut it = args.iter();
+     while let Some(arg) = it.next() {
+         let slot = match arg.as_str() {
+             "--name" => &mut name,
+             "--out" => &mut out,
++            "--embed" => &mut embed,
++            "--order" => &mut order,
++            "--default-scale" => &mut scale,
+             "--index" => {
+                 match it.next() {
+                     Some(v) => index.push(v.clone()),
+@@ -68,8 +87,25 @@ fn new(args: &[String]) -> ExitCode {
+     };
+     let layout = Path::new(&layout);
+     let out = out.map_or_else(|| layout.join("resources.pri"), PathBuf::from);
+-    let result = pri::build_layout(layout, name.as_deref(), &index, Some(&out))
+-        .map_err(|e| e.to_string())
++    let built = if embed.is_some() || order.is_some() || scale.is_some() {
++        let default_scale = match scale.as_deref().map(str::parse) {
++            None => pri::ProjectOptions::default().default_scale,
++            Some(Ok(n)) => n,
++            Some(Err(_)) => return usage_error("--default-scale needs a number"),
++        };
++        new_project(
++            layout,
++            name.as_deref(),
++            &index,
++            &out,
++            embed.as_deref().map(Path::new),
++            order.as_deref().map(Path::new),
++            &pri::ProjectOptions { default_scale },
++        )
++    } else {
++        pri::build_layout(layout, name.as_deref(), &index, Some(&out)).map_err(|e| e.to_string())
++    };
++    let result = built
+         .and_then(|file| pri::write(&file).map_err(|e| e.to_string()))
+         .and_then(|bytes| {
+             std::fs::write(&out, &bytes)
+@@ -88,6 +124,170 @@ fn new(args: &[String]) -> ExitCode {
+     }
+ }
+ 
++/// A project PRI: the layout's indexed files as paths, the embed folder's files as data.
++fn new_project(
++    layout: &Path,
++    name: Option<&str>,
++    index: &[String],
++    out: &Path,
++    embed: Option<&Path>,
++    order: Option<&Path>,
++    options: &pri::ProjectOptions,
++) -> Result<Pri, String> {
++    let name = match name {
++        Some(n) => n.to_string(),
++        None => {
++            let path = layout.join("AppxManifest.xml");
++            let text = std::fs::read_to_string(&path)
++                .map_err(|e| format!("{}: {e} (give --name instead)", path.display()))?;
++            pri::identity_name(&text).map_err(|e| e.to_string())?
++        }
++    };
++    let default = [pri::DEFAULT_INDEX.to_string()];
++    let index = if index.is_empty() {
++        &default[..]
++    } else {
++        index
++    };
++    let mut sources: Vec<pri::Source> = pri::scan(layout, index, Some(out))
++        .map_err(|e| e.to_string())?
++        .into_iter()
++        .map(|path| pri::Source {
++            path,
++            value: pri::SourceValue::Path,
++        })
++        .collect();
++    if let Some(dir) = embed {
++        let mut seen: std::collections::HashSet<String> =
++            sources.iter().map(|s| s.path.clone()).collect();
++        for path in pri::scan(dir, &[String::new()], Some(out)).map_err(|e| e.to_string())? {
++            if !seen.insert(path.clone()) {
++                return Err(format!("{path} is both a layout file and an embedded one"));
++            }
++            let file = dir.join(&path);
++            let data = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
++            sources.push(pri::Source {
++                path,
++                value: pri::SourceValue::Data(data),
++            });
++        }
++    }
++    let order: Vec<String> = match order {
++        Some(p) => std::fs::read_to_string(p)
++            .map_err(|e| format!("{}: {e}", p.display()))?
++            .lines()
++            .map(|l| l.replace('\\', "/"))
++            .collect(),
++        None => Vec::new(),
++    };
++    let sources = pri::order_sources(sources, &order).map_err(|e| e.to_string())?;
++    pri::build_project(&name, &sources, options).map_err(|e| e.to_string())
++}
++
++/// `pri compare`: the two files' candidates, sorted, side by side.
++fn compare(a: &str, b: &str) -> ExitCode {
++    let load = |path: &str| -> Result<Vec<pri::ResolvedCandidate>, String> {
++        let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
++        let file = pri::read(&data).map_err(|e| format!("{path}: {e}"))?;
++        let mut c = pri::candidates(&file).map_err(|e| format!("{path}: {e}"))?;
++        c.sort_by(|x, y| (&x.name, &x.qualifiers).cmp(&(&y.name, &y.qualifiers)));
++        Ok(c)
++    };
++    let (x, y) = match (load(a), load(b)) {
++        (Ok(x), Ok(y)) => (x, y),
++        (Err(e), _) | (_, Err(e)) => {
++            eprintln!("pri: {e}");
++            return ExitCode::from(2);
++        }
++    };
++    let key = |c: &pri::ResolvedCandidate| format!("{} [{}]", c.name, c.qualifiers);
++    let xs: std::collections::BTreeMap<String, &pri::ResolvedCandidate> =
++        x.iter().map(|c| (key(c), c)).collect();
++    let ys: std::collections::BTreeMap<String, &pri::ResolvedCandidate> =
++        y.iter().map(|c| (key(c), c)).collect();
++    let mut differ = 0;
++    for (k, c) in &xs {
++        match ys.get(k) {
++            None => {
++                println!("only in {a}: {k}");
++                differ += 1;
++            }
++            Some(d) if d.value_type != c.value_type || d.bytes != c.bytes => {
++                println!("differs: {k}");
++                differ += 1;
++            }
++            Some(_) => {}
++        }
++    }
++    for k in ys.keys().filter(|k| !xs.contains_key(*k)) {
++        println!("only in {b}: {k}");
++        differ += 1;
++    }
++    let embedded = x
++        .iter()
++        .filter(|c| c.value_type == Some(pri::EMBEDDED_DATA))
++        .count();
++    println!(
++        "{} candidates, {embedded} embedded, {differ} differences",
++        xs.len().max(ys.len())
++    );
++    if differ == 0 && x.len() == xs.len() && y.len() == ys.len() {
++        ExitCode::SUCCESS
++    } else {
++        ExitCode::FAILURE
++    }
++}
++
++/// `pri extract`: every embedded value to a file named by its item.
++fn extract(path: &str, out: &Path) -> ExitCode {
++    let result = std::fs::read(path)
++        .map_err(|e| format!("{path}: {e}"))
++        .and_then(|data| pri::read(&data).map_err(|e| format!("{path}: {e}")))
++        .and_then(|file| pri::candidates(&file).map_err(|e| format!("{path}: {e}")))
++        .and_then(|cands| {
++            let mut n = 0;
++            for c in cands {
++                if c.value_type != Some(pri::EMBEDDED_DATA) {
++                    continue;
++                }
++                let Some(bytes) = c.bytes else {
++                    return Err(format!("{}: the value lives in another file", c.name));
++                };
++                let rel = c.name.strip_prefix("Files/").unwrap_or(&c.name);
++                if rel
++                    .split('/')
++                    .any(|p| p.is_empty() || p == "." || p == "..")
++                {
++                    return Err(format!("{}: not a usable file name", c.name));
++                }
++                let mut target = out.join(rel);
++                if c.qualifiers != "neutral" {
++                    let mut s = target.into_os_string();
++                    s.push(format!("[{}]", c.qualifiers));
++                    target = PathBuf::from(s);
++                }
++                if let Some(parent) = target.parent() {
++                    std::fs::create_dir_all(parent)
++                        .map_err(|e| format!("{}: {e}", parent.display()))?;
++                }
++                std::fs::write(&target, &bytes)
++                    .map_err(|e| format!("{}: {e}", target.display()))?;
++                n += 1;
++            }
++            Ok(n)
++        });
++    match result {
++        Ok(n) => {
++            println!("{n} embedded values written to {}", out.display());
++            ExitCode::SUCCESS
++        }
++        Err(e) => {
++            eprintln!("pri: {e}");
++            ExitCode::FAILURE
++        }
++    }
++}
++
+ fn usage_error(what: &str) -> ExitCode {
+     eprintln!("pri: {what}\n{USAGE}");
+     ExitCode::from(2)
+diff --git a/src/project.rs b/src/project.rs
+new file mode 100644
+index 0000000..59f8fd7
+--- /dev/null
++++ b/src/project.rs
+@@ -0,0 +1,658 @@
++//! makepri's project PRI, as MSBuild's `GenerateProjectPriFile` writes it for an app: layout
++//! files as `AsciiPath` values and files embedded as data (makepri's `EmbedFiles` indexer, which
++//! holds compiled XAML, `.xbf`), one data item section per qualifier set.
++//!
++//! What differs from `build`, all read off a makepri PRI (docs/format.md, "Project PRIs"):
++//! - Items and scopes are numbered in the order the files come (makepri's resfile order), not in
++//!   name order. The names tree is still laid out sorted.
++//! - Qualifiers, qualifier sets and data sections are made in that order too, each item's
++//!   candidates in their given order; the map then lists them in makepri's candidate order.
++//! - Each qualifier set has its own `[mrm_dataitem]` section, the neutral one first.
++//! - A value goes into a section's small block while it ends within 0x7FFF bytes of it, and to
++//!   its large block otherwise; the section lists the small values first (MRT Core's
++//!   `DataItemsSectionBuilder`).
++//! - Scale's fallback scores follow the default scale, which needn't be 100.
++
++use std::collections::{BTreeMap, HashMap};
++
++use crate::build::{
++    err, fit, new_node, order_key, split_path, split_qualifiers, BuildError, Entry, Qual,
++    ASCII_PATH, BEST_SCORE, CONTRAST, DECN_SECTION, DEFAULT_TARGET_SIZE, MAP_SECTION, MAP_TYPES,
++    OTHER_TARGET_SIZE_SCORE, ROOT_SCOPE, SCALE, SCHEMA_SECTION, TARGET_SIZE, THEME,
++};
++use crate::write::pad_bodies;
++use crate::{
++    Body, Candidate, DataItem, DecnInfo, Descriptor, Distinct, Node, Pri, Qualifier, ResMap,
++    Schema, Scope, Section,
++};
++
++/// The value type of embedded data.
++const EMBEDDED_DATA: u8 = 2;
++/// The first data item section; the others follow it.
++const FIRST_DATA_SECTION: u16 = 4;
++/// Where a section's small block ends (MRT Core's `DEFFILE_SMALL_DATA_ITEM_MAX_SIZE`).
++const SMALL_DATA_MAX: usize = 0x7FFF;
++/// The descriptor flags makepri writes on a project PRI.
++const PROJECT_FLAGS: u16 = 2;
++/// The scales Windows defines; a name with another one is refused.
++const SCALES: [u32; 16] = [
++    80, 100, 120, 125, 140, 150, 160, 175, 180, 200, 225, 250, 300, 350, 400, 450,
++];
++
++/// One file of the PRI: its layout-relative path (with `/`), and what its candidate holds.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Source {
++    pub path: String,
++    pub value: SourceValue,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum SourceValue {
++    /// The file stays in the package: the candidate is its path (`AsciiPath`).
++    Path,
++    /// The file's bytes live in the PRI (`EmbeddedData`), as makepri's `EmbedFiles` does.
++    Data(Vec<u8>),
++}
++
++/// Options of a project PRI.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct ProjectOptions {
++    /// The scale that scores best (makepri's default qualifier `scale-N`).
++    pub default_scale: u32,
++}
++
++impl Default for ProjectOptions {
++    fn default() -> Self {
++        ProjectOptions { default_scale: 200 }
++    }
++}
++
++/// A scale's fallback score under default scale `default`. Below the default it grows from 250
++/// with the ratio; up to twice it falls by 250 per default; 4 times scores 437. Those are all
++/// the points makepri's files show (docs/format.md); other ratios are refused.
++pub(crate) fn scale_fallback(value: u32, default: u32) -> Option<u16> {
++    if !SCALES.contains(&value) || default == 0 {
++        return None;
++    }
++    let (v, d) = (u64::from(value), u64::from(default));
++    let score = if v < d {
++        250 + 500 * v / d
++    } else if v <= 2 * d {
++        (1000 * d - 250 * (v - d)) / d
++    } else if v == 4 * d {
++        437
++    } else {
++        return None;
++    };
++    u16::try_from(score).ok()
++}
++
++fn fallback(q: &Qual, default_scale: u32) -> Option<u16> {
++    match q.qtype {
++        SCALE => scale_fallback(q.value.parse().ok()?, default_scale),
++        TARGET_SIZE => Some(if q.value == DEFAULT_TARGET_SIZE {
++            BEST_SCORE
++        } else {
++            OTHER_TARGET_SIZE_SCORE
++        }),
++        CONTRAST => Some(if q.value == "STANDARD" { BEST_SCORE } else { 0 }),
++        THEME => Some(if q.value == "DARK" { BEST_SCORE } else { 0 }),
++        _ => Some(0),
++    }
++}
++
++/// The item path a file name stands for (`Assets/X.scale-200.png` -> `Assets/X.png`).
++pub fn item_path(file: &str) -> Result<String, BuildError> {
++    let (dirs, leaf) = split_path(file)?;
++    let (leaf, _) = split_qualifiers(leaf)?;
++    let mut path = dirs.join("/");
++    if !path.is_empty() {
++        path.push('/');
++    }
++    path.push_str(&leaf);
++    Ok(path)
++}
++
++/// Puts `sources` in makepri's order: items in the order of `order` (file or item paths, one
++/// per entry; an entry matching no file is ignored), then the remaining items by path; each
++/// item's files by path, ordinally.
++pub fn order_sources(sources: Vec<Source>, order: &[String]) -> Result<Vec<Source>, BuildError> {
++    let mut by_item: BTreeMap<String, Vec<Source>> = BTreeMap::new();
++    for s in sources {
++        by_item.entry(item_path(&s.path)?).or_default().push(s);
++    }
++    let mut out = Vec::new();
++    for entry in order {
++        let entry = entry.trim();
++        if entry.is_empty() {
++            continue;
++        }
++        if let Some(mut files) = by_item.remove(&item_path(entry)?) {
++            files.sort_by(|a, b| a.path.cmp(&b.path));
++            out.extend(files);
++        }
++    }
++    for (_, mut files) in by_item {
++        files.sort_by(|a, b| a.path.cmp(&b.path));
++        out.extend(files);
++    }
++    Ok(out)
++}
++
++/// One data item section while it is built: values in the order they came.
++#[derive(Default)]
++struct DataSection {
++    small: Vec<Vec<u8>>,
++    large: Vec<Vec<u8>>,
++    small_used: usize,
++}
++
++impl DataSection {
++    /// Adds a value: (large, index within its block).
++    fn add(&mut self, value: Vec<u8>) -> (bool, usize) {
++        let start = self.small_used.next_multiple_of(4);
++        if start + value.len() > SMALL_DATA_MAX {
++            self.large.push(value);
++            (true, self.large.len() - 1)
++        } else {
++            self.small_used = start + value.len();
++            self.small.push(value);
++            (false, self.small.len() - 1)
++        }
++    }
++
++    fn into_data_item(self) -> Result<DataItem, BuildError> {
++        // The writer lays the values out again; ranges only have to name them in order.
++        let mut data = Vec::new();
++        let mut strs = Vec::new();
++        let mut blobs = Vec::new();
++        for v in &self.small {
++            strs.push((
++                fit(data.len(), "a small value's offset")?,
++                fit(v.len(), "a small value's length")?,
++            ));
++            data.extend_from_slice(v);
++        }
++        for v in &self.large {
++            let at = u32::try_from(data.len()).or_else(|_| err("the data passes 4 GB"))?;
++            let len = u32::try_from(v.len()).or_else(|_| err("a value passes 4 GB"))?;
++            blobs.push((at, len));
++            data.extend_from_slice(v);
++        }
++        Ok(DataItem {
++            u0: 0,
++            strs,
++            blobs,
++            data,
++            pad: Vec::new(),
++        })
++    }
++}
++
++/// A candidate while built: its qualifiers, its qualifier set, and where its value went.
++struct Pending<'a> {
++    quals: &'a [Qual],
++    set: u16,
++    value_type: u8,
++    section: usize,
++    large: bool,
++    index: usize,
++}
++
++/// The project PRI of `sources` (in makepri's order, see `order_sources`) under identity `name`.
++pub fn build_project(
++    name: &str,
++    sources: &[Source],
++    options: &ProjectOptions,
++) -> Result<Pri, BuildError> {
++    if name.is_empty() || name.contains(['\0', '/', '\\']) || name.chars().count() > 0x7FFF {
++        return err(format!("\"{name}\" is no usable Identity Name"));
++    }
++    if sources.is_empty() {
++        return err("no files to index");
++    }
++
++    // Items and scopes, numbered as they come; the names tree.
++    let mut tree: BTreeMap<String, Entry> = BTreeMap::new();
++    let mut scope_index: HashMap<String, u16> = HashMap::new();
++    scope_index.insert(String::new(), 0);
++    let mut item_index: HashMap<String, usize> = HashMap::new();
++    // Per item, in item order: its sources and their qualifiers.
++    let mut items: Vec<Vec<(Vec<Qual>, &SourceValue, &str)>> = Vec::new();
++    for source in sources {
++        let file = source.path.as_str();
++        let (dirs, leaf) = split_path(file)?;
++        let (item_leaf, quals) = split_qualifiers(leaf)?;
++        let mut node = &mut tree;
++        let mut full = String::new();
++        let mut scopes = vec![ROOT_SCOPE];
++        scopes.extend(dirs.iter().copied());
++        for dir in scopes {
++            if !full.is_empty() {
++                full.push('/');
++            }
++            full.push_str(dir);
++            if !scope_index.contains_key(&full) {
++                let n = fit(scope_index.len(), "the scope count")?;
++                scope_index.insert(full.clone(), n);
++            }
++            let entry = node
++                .entry(dir.to_string())
++                .or_insert_with(|| Entry::Scope(BTreeMap::new()));
++            let Entry::Scope(sub) = entry else {
++                return err(format!("\"{file}\": \"{dir}\" is both a file and a folder"));
++            };
++            node = sub;
++        }
++        if matches!(node.get(&item_leaf), Some(Entry::Scope(_))) {
++            return err(format!(
++                "\"{file}\": \"{item_leaf}\" is both a file and a folder"
++            ));
++        }
++        node.insert(item_leaf.clone(), Entry::Item);
++        let full_item = format!("{full}/{item_leaf}");
++        let next = item_index.len();
++        let i = *item_index.entry(full_item).or_insert(next);
++        if i == items.len() {
++            items.push(Vec::new());
++        }
++        if items[i].iter().any(|(q, _, _)| *q == quals) {
++            return err(format!(
++                "\"{file}\": another file has the same item and qualifiers"
++            ));
++        }
++        items[i].push((quals, &source.value, file));
++    }
++    fit(items.len(), "the item count")?;
++
++    // The names tree, laid out sorted, with the indices given above.
++    let mut nodes = vec![new_node("", 0, true, 0)?];
++    let mut scope_rows = vec![
++        Scope {
++            node: 0,
++            children: 0,
++            first_child: 0,
++        };
++        scope_index.len()
++    ];
++    let mut item_nodes = vec![0u16; items.len()];
++    lay(
++        &mut nodes,
++        &mut scope_rows,
++        &mut item_nodes,
++        &scope_index,
++        &item_index,
++        (0, 0),
++        "",
++        &tree,
++    )?;
++
++    // Qualifiers, sets, decisions and values, item by item.
++    let mut distinct = vec![Distinct {
++        env: 0,
++        qualifier_type: 0,
++        op: 0,
++        value_type: 1,
++        value_offset: 0,
++        value: String::new(),
++    }];
++    let mut values: Vec<u16> = vec![0];
++    let mut quals = vec![Qualifier {
++        distinct: 0,
++        priority: 0,
++        fallback: 0,
++        reserved: 0,
++    }];
++    let mut sets: Vec<Vec<u16>> = vec![Vec::new()];
++    let mut decisions: Vec<Vec<u16>> = vec![Vec::new(), vec![0]];
++    let mut sections: Vec<DataSection> = vec![DataSection::default()];
++    let mut section_of_set: HashMap<u16, usize> = HashMap::from([(0, 0)]);
++    let mut per_item: Vec<Vec<Pending>> = Vec::new();
++    for cands in &items {
++        let mut pending = Vec::new();
++        for (cq, value, file) in cands {
++            let mut set = Vec::new();
++            for q in cq {
++                let di = match distinct
++                    .iter()
++                    .position(|d| d.qualifier_type == q.qtype && d.value == q.value)
++                {
++                    Some(i) => i,
++                    None => {
++                        distinct.push(Distinct {
++                            env: 2,
++                            qualifier_type: q.qtype,
++                            op: 0,
++                            value_type: 10,
++                            value_offset: u32::try_from(values.len())
++                                .or_else(|_| err("the qualifier values don't fit 32 bits"))?,
++                            value: q.value.clone(),
++                        });
++                        values.extend(q.value.encode_utf16());
++                        values.push(0);
++                        distinct.len() - 1
++                    }
++                };
++                let Some(score) = fallback(q, options.default_scale) else {
++                    return err(format!(
++                        "{file}: no fallback score for {} with default scale {}",
++                        q.value, options.default_scale
++                    ));
++                };
++                let qual = Qualifier {
++                    distinct: fit(di, "the distinct qualifier count")?,
++                    priority: q.priority,
++                    fallback: score,
++                    reserved: 0,
++                };
++                let qi = match quals.iter().position(|x| *x == qual) {
++                    Some(i) => i,
++                    None => {
++                        quals.push(qual);
++                        quals.len() - 1
++                    }
++                };
++                set.push(fit(qi, "the qualifier count")?);
++            }
++            let si = match sets.iter().position(|s| *s == set) {
++                Some(i) => i,
++                None => {
++                    sets.push(set);
++                    sets.len() - 1
++                }
++            };
++            let si = fit(si, "the qualifier set count")?;
++            let next = sections.len();
++            let section = *section_of_set.entry(si).or_insert(next);
++            if section == sections.len() {
++                sections.push(DataSection::default());
++            }
++            let (value_type, bytes) = match value {
++                SourceValue::Path => {
++                    let mut s = file.replace('/', "\\").into_bytes();
++                    s.push(0);
++                    (ASCII_PATH, s)
++                }
++                SourceValue::Data(d) => (EMBEDDED_DATA, d.clone()),
++            };
++            let (large, index) = sections[section].add(bytes);
++            pending.push(Pending {
++                quals: cq,
++                set: si,
++                value_type,
++                section,
++                large,
++                index,
++            });
++        }
++        pending.sort_by(|a, b| order_key(b.quals).cmp(&order_key(a.quals)));
++        per_item.push(pending);
++    }
++    let data_sections = fit(sections.len(), "the data section count")?;
++    let first_data = FIRST_DATA_SECTION;
++    if usize::from(first_data) + usize::from(data_sections) > usize::from(u16::MAX) {
++        return err("too many data sections");
++    }
++
++    let mut infos = Vec::new();
++    let mut candidates = Vec::new();
++    for pending in &per_item {
++        let decision: Vec<u16> = pending.iter().map(|p| p.set).collect();
++        let di = match decisions.iter().position(|d| *d == decision) {
++            Some(i) => i,
++            None => {
++                decisions.push(decision);
++                decisions.len() - 1
++            }
++        };
++        infos.push((
++            fit(di, "the decision count")?,
++            u32::try_from(candidates.len()).or_else(|_| err("too many candidates"))?,
++        ));
++        for p in pending {
++            let base = if p.large {
++                sections[p.section].small.len()
++            } else {
++                0
++            };
++            candidates.push(Candidate::Ref {
++                value_type: p.value_type,
++                file: 0,
++                item: fit(base + p.index, "a section's value count")?,
++                section: first_data + fit(p.section, "a data section index")?,
++            });
++        }
++    }
++    fit(candidates.len(), "the candidate count")?;
++
++    // The index table, as `build` lays it, but opening with decision 1's neutral set as
++    // makepri's does.
++    let mut index_table: Vec<u16> = vec![0];
++    let mut place = |seq: &[u16]| -> Result<(u16, u16), BuildError> {
++        if seq.is_empty() {
++            return Ok((0, 0));
++        }
++        let at = match index_table.windows(seq.len()).position(|w| w == seq) {
++            Some(i) => i,
++            None => {
++                index_table.extend_from_slice(seq);
++                index_table.len() - seq.len()
++            }
++        };
++        Ok((fit(at, "the index table")?, fit(seq.len(), "a run")?))
++    };
++    let set_rows = sets
++        .iter()
++        .map(|s| place(s))
++        .collect::<Result<Vec<_>, _>>()?;
++    let decision_rows = decisions
++        .iter()
++        .map(|d| place(d))
++        .collect::<Result<Vec<_>, _>>()?;
++    if index_table.is_empty() {
++        index_table.push(0);
++    }
++
++    let n_items = u32::try_from(items.len()).or_else(|_| err("too many items"))?;
++    let section = |id: &[u8; 16], body| Section {
++        id: *id,
++        toc_flags: 0,
++        toc_section_flags: 0,
++        toc_qualifier: 0,
++        header_qualifier: 0,
++        header_flags: 0,
++        header_section_flags: 0,
++        header_u28: 0,
++        body,
++        reserved: 0,
++    };
++    let mut out = vec![
++        section(
++            b"[mrm_decn_info]\0",
++            Body::Decisions(DecnInfo {
++                decisions: decision_rows,
++                sets: set_rows,
++                quals,
++                distinct,
++                index_table,
++                values: values.iter().flat_map(|u| u.to_le_bytes()).collect(),
++                pad: Vec::new(),
++            }),
++        ),
++        section(
++            b"[mrm_pridescex]\0",
++            Body::Descriptor(Descriptor {
++                flags: PROJECT_FLAGS,
++                included_file_list: 0xFFFF,
++                u4: 0,
++                primary_map: MAP_SECTION,
++                u18: 0,
++                schemas: vec![SCHEMA_SECTION],
++                decn_infos: vec![DECN_SECTION],
++                res_maps: vec![MAP_SECTION],
++                file_lists: Vec::new(),
++                data_items: (first_data..first_data + data_sections).collect(),
++                tail: vec![0; descriptor_tail(&[1, 1, 1, usize::from(data_sections)])],
++            }),
++        ),
++        section(
++            b"[mrm_hschemaex] ",
++            Body::Schema(Some(Schema {
++                extended: true,
++                hnames_id: Some(*b"[def_hnamesx]  \0"),
++                major: 1,
++                minor: 0,
++                checksum: 0,
++                unique_name: format!("ms-appx://{name}/"),
++                name: name.to_string(),
++                max_full_path: 0,
++                total: 0,
++                nodes,
++                scopes: scope_rows,
++                items: item_nodes,
++                names_uni: Vec::new(),
++                names_ascii: Vec::new(),
++                pad: Vec::new(),
++            })),
++        ),
++        section(
++            b"[mrm_res_map2_]\0",
++            Body::Map(ResMap {
++                v2: true,
++                env: Vec::new(),
++                env_count: 0,
++                schema_section: SCHEMA_SECTION,
++                schema_ref: Vec::new(),
++                decn_section: DECN_SECTION,
++                types: (0..MAP_TYPES).map(|i| (4, i)).collect(),
++                flags: 0,
++                item_to_group: vec![(0, 0)],
++                groups: vec![(n_items, 0)],
++                infos,
++                large_from: None,
++                candidates,
++                data: Vec::new(),
++                pad: Vec::new(),
++            }),
++        ),
++    ];
++    for s in sections {
++        out.push(section(
++            b"[mrm_dataitem] \0",
++            Body::Data(s.into_data_item()?),
++        ));
++    }
++    let mut pri = Pri {
++        magic: "mrm_pri2".into(),
++        header_u8: 0,
++        header_u10: 1,
++        header_u26: 0xFFFF,
++        header_u28: 0,
++        sections: out,
++    };
++    pad_bodies(&mut pri).map_err(|e| BuildError { what: e.what })?;
++    Ok(pri)
++}
++
++/// The descriptor's zero tail, which ends its body on 8 bytes: a fixed part of 4 (mod 8),
++/// then 16 bits per listed section.
++fn descriptor_tail(lists: &[usize]) -> usize {
++    let n: usize = lists.iter().sum();
++    (8 - (4 + 2 * n) % 8) % 8
++}
++
++/// A scope's children sit together, sorted case-insensitively; each child scope's own children
++/// follow in turn (as `build`), but nodes carry the indices the files' order gave them.
++#[allow(clippy::too_many_arguments)]
++fn lay(
++    nodes: &mut Vec<Node>,
++    scopes: &mut [Scope],
++    items: &mut [u16],
++    scope_index: &HashMap<String, u16>,
++    item_index: &HashMap<String, usize>,
++    (node_i, scope_i): (usize, usize),
++    path: &str,
++    tree: &BTreeMap<String, Entry>,
++) -> Result<(), BuildError> {
++    let mut names: Vec<&String> = tree.keys().collect();
++    names.sort_by_key(|n| n.to_lowercase());
++    let first = nodes.len();
++    let mut child_scopes = Vec::new();
++    for name in &names {
++        let full = if path.is_empty() {
++            name.to_string()
++        } else {
++            format!("{path}/{name}")
++        };
++        let at = fit(nodes.len(), "the node count")?;
++        let parent = fit(node_i, "a node index")?;
++        let node = match &tree[*name] {
++            Entry::Scope(sub) => {
++                let index = scope_index[&full];
++                scopes[usize::from(index)].node = at;
++                child_scopes.push((usize::from(at), usize::from(index), full, sub));
++                new_node(name, parent, true, index)?
++            }
++            Entry::Item => {
++                let index = item_index[&full];
++                items[index] = at;
++                new_node(name, parent, false, fit(index, "the item count")?)?
++            }
++        };
++        nodes.push(node);
++    }
++    scopes[scope_i].children = fit(names.len(), "a scope's children")?;
++    scopes[scope_i].first_child = fit(first, "a node index")?;
++    for (child_node, child_scope, full, sub) in child_scopes {
++        lay(
++            nodes,
++            scopes,
++            items,
++            scope_index,
++            item_index,
++            (child_node, child_scope),
++            &full,
++            sub,
++        )?;
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn scale_scores_follow_the_default() {
++        // A reference PRI (default 200).
++        for (v, s) in [(100, 500), (125, 562), (150, 625), (200, 1000), (400, 750)] {
++            assert_eq!(scale_fallback(v, 200), Some(s), "scale {v}");
++        }
++        // The default-100 scores `build` keeps in its table.
++        for (v, s) in crate::build::SCALE_FALLBACK {
++            assert_eq!(scale_fallback(v, 100), Some(s), "scale {v}");
++        }
++        assert_eq!(scale_fallback(123, 100), None);
++        assert_eq!(scale_fallback(450, 100), None);
++    }
++
++    #[test]
++    fn small_values_first_then_large() {
++        let mut s = DataSection::default();
++        assert_eq!(s.add(vec![1; 10]), (false, 0));
++        assert_eq!(s.add(vec![2; SMALL_DATA_MAX]), (true, 0));
++        // Starts at 12 (4-aligned) and ends at 0x7FFF exactly: still small.
++        assert_eq!(s.add(vec![3; SMALL_DATA_MAX - 12]), (false, 1));
++        assert_eq!(s.add(vec![4; 1]), (true, 1));
++        let d = s.into_data_item().unwrap();
++        assert_eq!((d.strs.len(), d.blobs.len()), (2, 2));
++        let v = d.values();
++        assert_eq!((v[0][0], v[1][0], v[2][0], v[3][0]), (1, 3, 2, 4));
++    }
++
++    #[test]
++    fn descriptor_tails_end_on_8() {
++        assert_eq!(descriptor_tail(&[1, 1, 1, 1]), 4);
++        assert_eq!(descriptor_tail(&[1, 1, 1, 16]), 6);
++    }
++}
+diff --git a/tests/project.rs b/tests/project.rs
+new file mode 100644
+index 0000000..9081d83
+--- /dev/null
++++ b/tests/project.rs
+@@ -0,0 +1,263 @@
++//! Project PRIs (`build_project`, `pri new --embed`): layout files as paths, embedded files as
++//! data, in makepri's order and section layout.
++
++use std::path::{Path, PathBuf};
++use std::process::Command;
++
++use pri::{Body, Source, SourceValue};
++
++fn path(p: &str) -> Source {
++    Source {
++        path: p.into(),
++        value: SourceValue::Path,
++    }
++}
++
++fn data(p: &str, bytes: Vec<u8>) -> Source {
++    Source {
++        path: p.into(),
++        value: SourceValue::Data(bytes),
++    }
++}
++
++/// Builds, writes, reads back and checks the roundtrip.
++fn built(sources: Vec<Source>, order: &[&str]) -> pri::Pri {
++    let order: Vec<String> = order.iter().map(|s| s.to_string()).collect();
++    let sources = pri::order_sources(sources, &order).unwrap();
++    let model = pri::build_project("Test.App", &sources, &pri::ProjectOptions::default()).unwrap();
++    let bytes = pri::write(&model).unwrap();
++    let back = pri::read(&bytes).unwrap();
++    assert_eq!(pri::write(&back).unwrap(), bytes, "roundtrip");
++    back
++}
++
++fn xbf(n: usize, fill: u8) -> Vec<u8> {
++    let mut v = b"XBF\0".to_vec();
++    v.resize(n, fill);
++    v
++}
++
++#[test]
++fn embedded_values_come_back_and_paths_stay_paths() {
++    let big = xbf(70_000, 7);
++    let pri = built(
++        vec![
++            path("Assets/Logo.scale-100.png"),
++            path("Assets/Logo.scale-200.png"),
++            path("example_core.dll"),
++            data("App.xbf", xbf(100, 1)),
++            data("Controls/Big.xbf", big.clone()),
++            data("MainPage.xbf", xbf(3000, 2)),
++        ],
++        &[],
++    );
++    let cands = pri::candidates(&pri).unwrap();
++    let find = |name: &str, q: &str| {
++        cands
++            .iter()
++            .find(|c| c.name == name && c.qualifiers == q)
++            .unwrap_or_else(|| panic!("{name} {q}"))
++    };
++    assert_eq!(find("Files/App.xbf", "neutral").bytes, Some(xbf(100, 1)));
++    assert_eq!(find("Files/Controls/Big.xbf", "neutral").bytes, Some(big));
++    assert_eq!(
++        find("Files/App.xbf", "neutral").value_type,
++        Some(pri::EMBEDDED_DATA)
++    );
++    assert_eq!(
++        find("Files/example_core.dll", "neutral").bytes.as_deref(),
++        Some(&b"example_core.dll\0"[..])
++    );
++    assert_eq!(
++        find("Files/Assets/Logo.png", "Scale=200(200/1000)")
++            .bytes
++            .as_deref(),
++        Some(&b"Assets\\Logo.scale-200.png\0"[..])
++    );
++    assert_eq!(cands.len(), 6);
++
++    // One data section per qualifier set: neutral, scale-100, scale-200.
++    let data: Vec<&pri::DataItem> = pri
++        .sections
++        .iter()
++        .filter_map(|s| match &s.body {
++            Body::Data(d) => Some(d),
++            _ => None,
++        })
++        .collect();
++    assert_eq!(data.len(), 3);
++    // The 70 000-byte value is the neutral section's only large one.
++    assert_eq!((data[0].strs.len(), data[0].blobs.len()), (3, 1));
++}
++
++#[test]
++fn items_and_scopes_are_numbered_in_the_given_order() {
++    let pri = built(
++        vec![
++            path("Assets/A.png"),
++            path("z.dll"),
++            data("Views/V.xbf", xbf(10, 0)),
++            data("App.xbf", xbf(10, 0)),
++        ],
++        &["Views/V.xbf", "z.dll", "Assets/A.scale-200.png"],
++    );
++    let Some(Body::Schema(Some(h))) = pri
++        .sections
++        .iter()
++        .map(|s| &s.body)
++        .find(|b| matches!(b, Body::Schema(_)))
++    else {
++        panic!("no schema");
++    };
++    let names = h.full_names();
++    let item = |i: u16| names[h.items[usize::from(i)] as usize].clone();
++    assert_eq!(item(0), "Files/Views/V.xbf");
++    assert_eq!(item(1), "Files/z.dll");
++    assert_eq!(item(2), "Files/Assets/A.png");
++    assert_eq!(item(3), "Files/App.xbf");
++    // Scopes by first use: root, Files, Views, Assets.
++    let scope = |i: usize| names[h.scopes[i].node as usize].clone();
++    assert_eq!(scope(2), "Files/Views");
++    assert_eq!(scope(3), "Files/Assets");
++    // The tree itself stays sorted: Files' children are App.xbf, Assets, Views, z.dll.
++    let files_children: Vec<&str> = h
++        .nodes
++        .iter()
++        .filter(|n| n.parent == 1 && !n.name.is_empty())
++        .map(|n| n.name.as_str())
++        .collect();
++    assert_eq!(files_children, ["App.xbf", "Assets", "Views", "z.dll"]);
++}
++
++#[test]
++fn duplicate_files_are_an_error() {
++    let s = vec![path("A.png"), data("A.png", vec![1])];
++    assert!(pri::build_project("P", &s, &pri::ProjectOptions::default()).is_err());
++    assert!(pri::build_project("P", &[], &pri::ProjectOptions::default()).is_err());
++}
++
++fn tmp(name: &str) -> PathBuf {
++    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
++    let _ = std::fs::remove_dir_all(&dir);
++    std::fs::create_dir_all(&dir).unwrap();
++    dir
++}
++
++fn write(path: &Path, bytes: &[u8]) {
++    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
++    std::fs::write(path, bytes).unwrap();
++}
++
++fn pri_cmd(args: &[&Path]) -> std::process::Output {
++    Command::new(env!("CARGO_BIN_EXE_pri"))
++        .args(args)
++        .output()
++        .unwrap()
++}
++
++#[test]
++fn cli_embeds_extracts_and_compares() {
++    let dir = tmp("project-cli");
++    let layout = dir.join("layout");
++    let embed = dir.join("xbf");
++    write(&layout.join("Assets/Logo.scale-200.png"), b"png");
++    write(&layout.join("example_core.dll"), b"dll");
++    write(&embed.join("App.xbf"), &xbf(64, 1));
++    write(&embed.join("Controls/Card.xbf"), &xbf(40_000, 2));
++    let order = dir.join("order.txt");
++    std::fs::write(&order, "Controls\\Card.xbf\nApp.xbf\n").unwrap();
++    let out = dir.join("resources.pri");
++    let run = Command::new(env!("CARGO_BIN_EXE_pri"))
++        .arg("new")
++        .arg(&layout)
++        .args(["--index", "", "--name", "Test.App", "--embed"])
++        .arg(&embed)
++        .arg("--order")
++        .arg(&order)
++        .arg("--out")
++        .arg(&out)
++        .output()
++        .unwrap();
++    assert!(
++        run.status.success(),
++        "{}",
++        String::from_utf8_lossy(&run.stderr)
++    );
++
++    let extracted = dir.join("extracted");
++    let run = pri_cmd(&[Path::new("extract"), &out, &extracted]);
++    assert!(
++        run.status.success(),
++        "{}",
++        String::from_utf8_lossy(&run.stderr)
++    );
++    assert_eq!(
++        std::fs::read(extracted.join("App.xbf")).unwrap(),
++        xbf(64, 1)
++    );
++    assert_eq!(
++        std::fs::read(extracted.join("Controls/Card.xbf")).unwrap(),
++        xbf(40_000, 2)
++    );
++    assert!(!extracted.join("example_core.dll").exists());
++
++    // Same resources in another order: compare says equal; a changed byte: different.
++    let other = dir.join("other.pri");
++    let run = Command::new(env!("CARGO_BIN_EXE_pri"))
++        .arg("new")
++        .arg(&layout)
++        .args(["--index", "", "--name", "Test.App", "--embed"])
++        .arg(&embed)
++        .arg("--out")
++        .arg(&other)
++        .output()
++        .unwrap();
++    assert!(run.status.success());
++    assert_ne!(std::fs::read(&out).unwrap(), std::fs::read(&other).unwrap());
++    assert!(pri_cmd(&[Path::new("compare"), &out, &other])
++        .status
++        .success());
++    write(&embed.join("App.xbf"), &xbf(64, 9));
++    let run = Command::new(env!("CARGO_BIN_EXE_pri"))
++        .arg("new")
++        .arg(&layout)
++        .args(["--index", "", "--name", "Test.App", "--embed"])
++        .arg(&embed)
++        .arg("--out")
++        .arg(&other)
++        .output()
++        .unwrap();
++    assert!(run.status.success());
++    let cmp = pri_cmd(&[Path::new("compare"), &out, &other]);
++    assert!(!cmp.status.success());
++    assert!(String::from_utf8_lossy(&cmp.stdout).contains("differs: Files/App.xbf [neutral]"));
++}
++
++/// Against a makepri PRI kept outside the repository: `PRI_MAKEPRI_GOLDEN=<dir>` with
++/// `resources.pri`, `index/` (the indexed layout files), `xbf/` (its embedded files, from
++/// `pri extract`), `order.txt` and `name.txt`. Skipped without it.
++#[test]
++fn makepri_golden_when_given() {
++    let Some(dir) = std::env::var_os("PRI_MAKEPRI_GOLDEN").map(PathBuf::from) else {
++        return;
++    };
++    let name = std::fs::read_to_string(dir.join("name.txt")).unwrap();
++    let out = tmp("makepri-golden").join("resources.pri");
++    let run = Command::new(env!("CARGO_BIN_EXE_pri"))
++        .arg("new")
++        .arg(dir.join("index"))
++        .args(["--index", "", "--name", name.trim(), "--embed"])
++        .arg(dir.join("xbf"))
++        .arg("--order")
++        .arg(dir.join("order.txt"))
++        .arg("--out")
++        .arg(&out)
++        .output()
++        .unwrap();
++    assert!(
++        run.status.success(),
++        "{}",
++        String::from_utf8_lossy(&run.stderr)
++    );
++    assert!(std::fs::read(&out).unwrap() == std::fs::read(dir.join("resources.pri")).unwrap());
++}

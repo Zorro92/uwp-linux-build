@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# lld-link wrapper for ILC (CppLinker): runs lld-link from the xwin podman image with the xwin CRT/SDK
+# import libraries. /Brepro: no link time stamp; the PE time stamp and PDB GUID are hashes of the
+# output, so two links of the same objects give the same bytes. The work dir (objects, output) and the
+# NuGet cache (NativeAOT runtime libraries) are mounted at their host paths, so the paths ILC passes
+# stay valid.
+#
+# Library names are matched case-insensitively: ILC asks for e.g. "Synchronization.lib" (.NET 11),
+# while xwin only has the lower-case and upper-case spellings. A bare *.lib name (in the arguments or a
+# response file) that the sysroot lacks in that exact spelling gets a link with that spelling in
+# $UWPLB_WORK_DIR/lib-alias, which is added as the last /libpath.
+set -euo pipefail
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+# shellcheck source=SCRIPTDIR/../lib/common.sh
+source "$here/../lib/common.sh"
+load_config
+sysroot=$UWPLB_XWIN_SYSROOT
+libdirs=("$sysroot/crt/lib/x86_64" "$sysroot/sdk/lib/ucrt/x86_64" "$sysroot/sdk/lib/um/x86_64")
+alias_dir=$UWPLB_WORK_DIR/lib-alias
+mkdir -p -- "$alias_dir"
+
+names=()
+for arg in "$@"; do
+  if [[ $arg == @* && -f ${arg#@} ]]; then
+    mapfile -t -O "${#names[@]}" names < <(grep -oiE '(^|[[:space:]"])[A-Za-z0-9_.-]+\.lib"?([[:space:]]|$)' "${arg#@}" | tr -d ' "\t')
+  elif [[ $arg =~ ^[A-Za-z0-9_.-]+\.[Ll][Ii][Bb]$ ]]; then
+    names+=("$arg")
+  fi
+done
+for name in "${names[@]}"; do
+  found=0
+  for dir in "${libdirs[@]}"; do
+    if [[ -e $dir/$name ]]; then found=1; break; fi
+  done
+  [[ $found == 0 && ! -e $alias_dir/$name ]] || continue
+  for dir in "${libdirs[@]}"; do
+    match=$(find "$dir" -maxdepth 1 -iname "$name" -print -quit)
+    if [[ -n $match ]]; then ln -sfn -- "$match" "$alias_dir/$name"; break; fi
+  done
+done
+
+exec timeout -s KILL 180 podman run --rm --network=none --entrypoint /usr/bin/lld-link \
+  -v "$UWPLB_WORK_DIR:$UWPLB_WORK_DIR" -v "$UWPLB_NUGET_DIR:$UWPLB_NUGET_DIR:ro" \
+  -v "$sysroot:$sysroot:ro" -w "$PWD" \
+  "$UWPLB_XWIN_IMAGE" "$@" /Brepro \
+  "/libpath:${libdirs[0]}" "/libpath:${libdirs[1]}" "/libpath:${libdirs[2]}" "/libpath:$alias_dir"

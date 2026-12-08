@@ -1,0 +1,180 @@
+From e6c2c56bcddce62dd9f0ff87dd51094e1f5f2fc4 Mon Sep 17 00:00:00 2001
+From: uwp-linux-build <uwp-linux-build@localhost.invalid>
+Date: Fri, 4 Dec 2026 03:52:31 +0000
+Subject: [PATCH] XBF: write XBF in process with XbfKit off Windows
+
+When compiled with UWPLB_XBFKIT, XbfGenerator uses XbfKit's GenXbf-compatible
+compiler instead of genxbf.dll when the build does not run on Windows or the
+UseManagedXbf environment variable is true. App type metadata comes from the
+existing IXbfMetadataProvider through a small adapter.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../Microsoft/Xaml/XBF/ManagedXbfWriter.cs    | 140 ++++++++++++++++++
+ .../Microsoft/Xaml/XBF/XbfGenerator.cs        |   6 +
+ 2 files changed, 146 insertions(+)
+ create mode 100644 src/XamlCompiler/BuildTasks/Microsoft/Xaml/XBF/ManagedXbfWriter.cs
+
+diff --git a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XBF/ManagedXbfWriter.cs b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XBF/ManagedXbfWriter.cs
+new file mode 100644
+index 000000000..9ebe9661d
+--- /dev/null
++++ b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XBF/ManagedXbfWriter.cs
+@@ -0,0 +1,140 @@
++// Copyright (c) Microsoft Corporation.
++// Licensed under the MIT License. See LICENSE in the project root for license information.
++
++#if UWPLB_XBFKIT
++namespace Microsoft.UI.Xaml.Markup.Compiler.XBF
++{
++    using System;
++    using System.Collections.Generic;
++    using System.IO;
++    using System.Runtime.InteropServices;
++    using XbfKit.Compilation.GenXbf;
++
++    /// <summary>
++    /// Writes XBF in process with XbfKit's GenXbf-compatible compiler instead of the native genxbf.dll.
++    /// Used when the build does not run on Windows, or when the UseManagedXbf environment variable is "true".
++    /// Line information is never written (matches DisableXbfLineInfo=true builds).
++    /// </summary>
++    internal static class ManagedXbfWriter
++    {
++        public static bool ShouldUse()
++        {
++            return !RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
++                || string.Equals(Environment.GetEnvironmentVariable("UseManagedXbf"), "true", StringComparison.OrdinalIgnoreCase);
++        }
++
++        public static bool Generate(IEnumerable<IXbfFileNameInfo> files, IXbfMetadataProvider metadata, List<XamlCompileError> errors)
++        {
++            var provider = new MetadataAdapter(metadata);
++            bool ok = true;
++            foreach (IXbfFileNameInfo file in files)
++            {
++                string sourcePath = (file as XbfFileNameInfo)?.SourceXamlName ?? file.GivenXamlName;
++                try
++                {
++                    string xaml = File.ReadAllText(file.InputXamlName);
++                    byte[] source = File.ReadAllBytes(sourcePath);
++                    using (var buffer = new MemoryStream())
++                    {
++                        GenXbfCompiler.Compile(xaml, source, provider, buffer);
++                        Directory.CreateDirectory(Path.GetDirectoryName(file.OutputXbfName));
++                        File.WriteAllBytes(file.OutputXbfName, buffer.ToArray());
++                    }
++                }
++                catch (Exception ex)
++                {
++                    errors.Add(new XbfGenerationGeneralFailure(file.GivenXamlName + ": " + ex.Message));
++                    ok = false;
++                }
++            }
++
++            return ok;
++        }
++
++        private sealed class MetadataAdapter : IGenXbfMetadataProvider
++        {
++            private readonly IXbfMetadataProvider _inner;
++            private readonly Dictionary<string, IGenXbfTypeInfo> _cache = new Dictionary<string, IGenXbfTypeInfo>(StringComparer.Ordinal);
++
++            public MetadataAdapter(IXbfMetadataProvider inner)
++            {
++                _inner = inner;
++            }
++
++            public IGenXbfTypeInfo GetType(string fullName)
++            {
++                if (!_cache.TryGetValue(fullName, out IGenXbfTypeInfo info))
++                {
++                    IXbfType type = _inner.GetXamlType(fullName);
++                    info = type == null ? null : Wrap(type);
++                    _cache[fullName] = info;
++                }
++
++                return info;
++            }
++
++            internal IGenXbfTypeInfo Wrap(IXbfType type)
++            {
++                if (type == null)
++                {
++                    return null;
++                }
++
++                if (_cache.TryGetValue(type.FullName, out IGenXbfTypeInfo info) && info != null)
++                {
++                    return info;
++                }
++
++                info = new TypeAdapter(this, type);
++                _cache[type.FullName] = info;
++                return info;
++            }
++        }
++
++        private sealed class TypeAdapter : IGenXbfTypeInfo
++        {
++            private readonly MetadataAdapter _owner;
++            private readonly IXbfType _type;
++
++            public TypeAdapter(MetadataAdapter owner, IXbfType type)
++            {
++                _owner = owner;
++                _type = type;
++            }
++
++            public string FullName => _type.FullName;
++
++            public IGenXbfTypeInfo BaseType => _owner.Wrap(_type.BaseType);
++
++            public string ContentPropertyName => _type.ContentProperty?.Name;
++
++            public bool IsCollection => _type.IsCollection;
++
++            public bool IsDictionary => _type.IsDictionary;
++
++            public IGenXbfMemberInfo GetMember(string name)
++            {
++                IXbfMember member = _type.GetMember(name);
++                return member == null ? null : new MemberAdapter(member);
++            }
++        }
++
++        private sealed class MemberAdapter : IGenXbfMemberInfo
++        {
++            private readonly IXbfMember _member;
++
++            public MemberAdapter(IXbfMember member)
++            {
++                _member = member;
++            }
++
++            public string Name => _member.Name;
++
++            public string TypeFullName => _member.Type?.FullName;
++
++            // For attached properties TargetType is the type they attach to, not the owner; let XbfKit use the owner.
++            public string DeclaringTypeFullName => _member.IsAttachable ? null : _member.TargetType?.FullName;
++        }
++    }
++}
++#endif
+diff --git a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XBF/XbfGenerator.cs b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XBF/XbfGenerator.cs
+index eceed9231..5769f8ff2 100644
+--- a/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XBF/XbfGenerator.cs
++++ b/src/XamlCompiler/BuildTasks/Microsoft/Xaml/XBF/XbfGenerator.cs
+@@ -52,6 +52,12 @@ namespace Microsoft.UI.Xaml.Markup.Compiler.XBF
+ 
+         public bool GenerateXbfFiles(uint xbfGenerationFlags, bool v80Compat = false)
+         {
++#if UWPLB_XBFKIT
++            if (ManagedXbfWriter.ShouldUse())
++            {
++                return ManagedXbfWriter.Generate(this.xamlFiles, this.xbfMetadataProvider, this.XbfErrors);
++            }
++#endif
+             var dllHandle = IntPtr.Zero;
+             var dllPath = string.Empty;
+             switch (RuntimeInformation.ProcessArchitecture)

@@ -1,0 +1,16 @@
+# Not redistributable or local-only: extracted Windows SDK / VS files, NuGet cache, certificates, CI artifacts
+/kits/
+/vs/
+/nuget/
+*.pfx
+*.key
+*.p12
+/ci*/
+# Build output and local configuration
+/out/
+/work/
+/logs/
+config.env
+*.msix
+*.appx
+__pycache__/

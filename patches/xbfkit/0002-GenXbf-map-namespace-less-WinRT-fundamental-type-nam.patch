@@ -1,0 +1,36 @@
+From 904548dda4142aedf1bd5a5b3d24f94d74632026 Mon Sep 17 00:00:00 2001
+From: uwp-linux-build <uwp-linux-build@localhost.invalid>
+Date: Fri, 4 Dec 2026 03:52:31 +0000
+Subject: [PATCH] GenXbf: map namespace-less WinRT fundamental type names
+
+The markup compiler reports String/Object/Double/Int32/Boolean without a
+namespace; resolve them to the framework types so app properties of those
+types get the same conversions as in GenXbf.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ XbfKit/Compilation/GenXbf/GenXbfMetadata.cs | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/XbfKit/Compilation/GenXbf/GenXbfMetadata.cs b/XbfKit/Compilation/GenXbf/GenXbfMetadata.cs
+index a699460..2517b07 100644
+--- a/XbfKit/Compilation/GenXbf/GenXbfMetadata.cs
++++ b/XbfKit/Compilation/GenXbf/GenXbfMetadata.cs
+@@ -209,11 +209,12 @@ internal sealed class GenXbfTypeSystem
+ 
+         switch (fullName)
+         {
+-            case "System.String": return Trusted(TString);
+-            case "System.Object": return Trusted(TObject);
+-            case "System.Double": return Trusted(TDouble);
+-            case "System.Int32": return Trusted(TInt32);
+-            case "System.Boolean": return Trusted(TBoolean);
++            // The markup compiler names WinRT fundamental types without a namespace ("String", "Boolean", ...).
++            case "System.String" or "String": return Trusted(TString);
++            case "System.Object" or "Object": return Trusted(TObject);
++            case "System.Double" or "Double": return Trusted(TDouble);
++            case "System.Int32" or "Int32": return Trusted(TInt32);
++            case "System.Boolean" or "Boolean": return Trusted(TBoolean);
+         }
+ 
+         IGenXbfTypeInfo? info = _provider?.GetType(fullName);

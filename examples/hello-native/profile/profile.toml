@@ -1,0 +1,21 @@
+output_name = "Hello.Native"
+package_name = "Hello.Native_{version}_x64.msix"
+
+[app]
+managed = false
+xaml = false
+executable = "${UWPLB_STATE_DIR}/native/hello-native/Hello.Native.exe"
+
+[manifest]
+source = "Package.appxmanifest"
+
+[pri]
+entries = ["Assets"]
+embed_xbf = false
+
+[[build_steps]]
+name = "hello-native"
+script = "build.sh"
+output = "native/hello-native"
+source_inputs = ["hello.c"]
+toolkit_inputs = ["native/bin"]

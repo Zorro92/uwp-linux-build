@@ -1,0 +1,29 @@
+<!-- Imported into the source tree's Directory.Build.props by scripts/build-all.sh. Points the UWP XAML
+     and Windows SDK targets at the extracted Visual Studio and Windows Kits files. Paths come from the
+     environment (scripts/lib/common.sh exports them from config.env):
+       UWPLB_VS_DIR         extracted Visual Studio files (contains MSBuild/)
+       UWPLB_KITS_DIR       extracted Windows Kits files
+       UWPLB_MUXC_TASK_DIR  the patched XAML compiler task (scripts/xbf/build-task.sh) -->
+<Project>
+  <PropertyGroup>
+    <UwpLbVsDir>$([MSBuild]::EnsureTrailingSlash('$(UWPLB_VS_DIR)'))</UwpLbVsDir>
+    <UwpLbXamlDir>$(UwpLbVsDir)MSBuild/Microsoft/WindowsXaml/v18.0/8.21/</UwpLbXamlDir>
+    <VisualStudioVersion>18.0</VisualStudioVersion>
+    <WindowsKitsPath>$([MSBuild]::EnsureTrailingSlash('$(UWPLB_KITS_DIR)'))</WindowsKitsPath>
+    <UwpToolsMicrosoftWindowsUIXamlCSharpProps>$(UwpLbXamlDir)Microsoft.Windows.UI.Xaml.CSharp.ModernNET.props</UwpToolsMicrosoftWindowsUIXamlCSharpProps>
+    <UwpToolsMicrosoftWindowsUIXamlCSharpDefaultItemsProps>$(UwpLbXamlDir)Microsoft.Windows.UI.Xaml.CSharp.ModernNET.DefaultItems.props</UwpToolsMicrosoftWindowsUIXamlCSharpDefaultItemsProps>
+    <UwpToolsMicrosoftWindowsUIXamlCSharpTargets>$(UwpLbXamlDir)Microsoft.Windows.UI.Xaml.CSharp.ModernNET.targets</UwpToolsMicrosoftWindowsUIXamlCSharpTargets>
+    <!-- Open-source XAML compiler retargeted to Windows.UI.Xaml; set UwpLbUseMuxc=false to go back.
+         build-all.sh overrides both for compiled XAML (XBF). -->
+    <UwpLbMuxcTaskAssembly Condition="'$(UwpLbUseMuxc)' != 'false'">$([MSBuild]::EnsureTrailingSlash('$(UWPLB_MUXC_TASK_DIR)'))UwpLb.Uwp.Xaml.Markup.Compiler.dll</UwpLbMuxcTaskAssembly>
+    <DisableXbfGeneration Condition="'$(UwpLbUseMuxc)' != 'false'">true</DisableXbfGeneration>
+    <CustomAfterMicrosoftCommonTargets>$(MSBuildThisFileDirectory)hook.targets</CustomAfterMicrosoftCommonTargets>
+  </PropertyGroup>
+  <!-- The SDK's XAML targets call <CompileXaml> and <AddDefaultXamlLinkMetadata> by short name and register
+       them under namespace-qualified names from $(XamlCompilerTaskPath). A registration of the exact short name
+       wins over that partial match, so these send both calls to the patched open-source task without
+       touching the SDK's files. -->
+  <UsingTask TaskName="CompileXaml" AssemblyFile="$(UwpLbMuxcTaskAssembly)" Condition="'$(UwpLbMuxcTaskAssembly)' != ''" />
+  <UsingTask TaskName="AddDefaultXamlLinkMetadata" AssemblyFile="$(UwpLbMuxcTaskAssembly)" Condition="'$(UwpLbMuxcTaskAssembly)' != ''" />
+  <Import Project="$(UwpLbVsDir)MSBuild/Current/Imports/Microsoft.Common.Props/ImportBefore/Microsoft.Windows.UI.Xaml.CSharp.ModernNET.ImportBefore.props" />
+</Project>

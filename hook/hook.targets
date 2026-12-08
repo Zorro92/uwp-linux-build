@@ -1,0 +1,22 @@
+<!-- Imported through CustomAfterMicrosoftCommonTargets (hook.props). -->
+<Project>
+  <Import Project="$([MSBuild]::EnsureTrailingSlash('$(UWPLB_VS_DIR)'))MSBuild/Current/Microsoft.Common.Targets/ImportAfter/Microsoft.Windows.UI.Xaml.CSharp.ModernNET.ImportAfter.targets" />
+  <Target Name="GetInstalledSDKLocations" />
+  <Target Name="ResolveSDKReferences" />
+  <!-- muxc experiment: IIDOptimizer.exe is a Windows apphost; run the same managed tool through dotnet. -->
+  <Target Name="UwpLbIIDOptimizerViaDotnet" AfterTargets="CsWinRTGenerateIIDOptimizerResponseFile">
+    <PropertyGroup>
+      <CsWinRTIIDOptimizerCommand>"$(DOTNET_HOST_PATH)" "$(CsWinRTIIDOptimizerPath)IIDOptimizer.dll" %40"$(CsWinRTIIDOptimizerResponseFile)"</CsWinRTIIDOptimizerCommand>
+    </PropertyGroup>
+  </Target>
+  <!-- PRI item order (docs/findings/pri-order.md): the layout files the MSIX tooling's _GenerateProjectPriConfigurationFiles hands to
+       WinAppSdkGeneratePriConfigurationFiles come from ContentFilesProjectOutputGroup, i.e. @(ContentWithTargetPath).
+       Write each one's full source path and package path so scripts/pri/gen-order.py can sort them as the task does on Windows. -->
+  <Target Name="UwpLbWritePriLayoutItems" AfterTargets="AssignTargetPaths" DependsOnTargets="AssignTargetPaths"
+          Condition="'$(UwpLbPriItemsFile)' != '' and '$(MSBuildProjectFullPath)' == '$(UwpLbPriProject)'">
+    <ItemGroup>
+      <_UwpLbPriLayoutLine Include="@(ContentWithTargetPath->'%(FullPath)|%(TargetPath)|%(ExcludeFromResourceIndex)')" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(UwpLbPriItemsFile)" Lines="@(_UwpLbPriLayoutLine)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
+</Project>

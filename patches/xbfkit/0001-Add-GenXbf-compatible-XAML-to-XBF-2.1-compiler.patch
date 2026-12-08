@@ -1,0 +1,1955 @@
+From aaa72a0039c3792f3a3feee5582a33fdb9be1d61 Mon Sep 17 00:00:00 2001
+From: uwp-linux-build <uwp-linux-build@localhost.invalid>
+Date: Fri, 4 Dec 2026 03:46:44 +0000
+Subject: [PATCH] Add GenXbf-compatible XAML to XBF 2.1 compiler
+
+GenXbfCompiler reproduces the WUX GenXbf (10.0.26100) output: optimized
+ObjectWriter nodes, Style/ResourceDictionary/VisualStateGroupCollection
+custom writers, deferred templates with resource reference lists, string
+and type table ordering in persist order, and the source checksum.
+App types come from an IGenXbfMetadataProvider.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ XbfKit/Compilation/GenXbf/GenXbfCompiler.cs  |   28 +
+ XbfKit/Compilation/GenXbf/GenXbfEmitter.cs   | 1080 ++++++++++++++++++
+ XbfKit/Compilation/GenXbf/GenXbfMetadata.cs  |  410 +++++++
+ XbfKit/Compilation/GenXbf/GenXbfPersister.cs |  286 +++++
+ XbfKit/Schema/XbfSchema.cs                   |   92 ++
+ 5 files changed, 1896 insertions(+)
+ create mode 100644 XbfKit/Compilation/GenXbf/GenXbfCompiler.cs
+ create mode 100644 XbfKit/Compilation/GenXbf/GenXbfEmitter.cs
+ create mode 100644 XbfKit/Compilation/GenXbf/GenXbfMetadata.cs
+ create mode 100644 XbfKit/Compilation/GenXbf/GenXbfPersister.cs
+
+diff --git a/XbfKit/Compilation/GenXbf/GenXbfCompiler.cs b/XbfKit/Compilation/GenXbf/GenXbfCompiler.cs
+new file mode 100644
+index 0000000..7791d68
+--- /dev/null
++++ b/XbfKit/Compilation/GenXbf/GenXbfCompiler.cs
+@@ -0,0 +1,28 @@
++using System.Xml.Linq;
++using XbfKit.IO;
++using XbfKit.Schema;
++
++namespace XbfKit.Compilation.GenXbf;
++
++/// <summary>
++/// Compiles XAML to XBF 2.1 the way the Windows SDK GenXbf (WUX, build 26100) does, so the output can match
++/// genxbf.dll byte for byte. Input is the pass-2 XAML the markup compiler hands to GenXbf.
++/// </summary>
++public static class GenXbfCompiler
++{
++    /// <summary>Compiles <paramref name="xaml"/> and writes the XBF document to <paramref name="output"/>.</summary>
++    /// <param name="xaml">The XAML text to compile (pass-2 output of the markup compiler).</param>
++    /// <param name="sourceFile">The bytes of the original source XAML file, used for the header checksum.</param>
++    /// <param name="provider">Metadata for app and library types, or <see langword="null"/>.</param>
++    /// <param name="output">The stream that receives the XBF document.</param>
++    public static void Compile(string xaml, byte[] sourceFile, IGenXbfMetadataProvider? provider, Stream output)
++    {
++        XDocument doc = XDocument.Parse(xaml, LoadOptions.PreserveWhitespace);
++        var ts = new GenXbfTypeSystem(XbfSchemaCatalog.Get(XbfDialect.WUX), provider);
++        var emitter = new GenXbfEmitter(ts);
++        GNodeList main = emitter.Emit(doc);
++        var persister = new GenXbfPersister(emitter.XmlNamespaces);
++        XbfDocument document = persister.Persist(main, GenXbfPersister.HashSource(sourceFile));
++        XbfDocumentWriter.Write(document, output);
++    }
++}
+diff --git a/XbfKit/Compilation/GenXbf/GenXbfEmitter.cs b/XbfKit/Compilation/GenXbf/GenXbfEmitter.cs
+new file mode 100644
+index 0000000..c88a96d
+--- /dev/null
++++ b/XbfKit/Compilation/GenXbf/GenXbfEmitter.cs
+@@ -0,0 +1,1080 @@
++using System.Globalization;
++using System.Xml.Linq;
++
++namespace XbfKit.Compilation.GenXbf;
++
++/// <summary>Turns XAML into optimized GenXbf node lists (the output of GenXbf's ObjectWriter and custom writers).</summary>
++internal sealed class GenXbfEmitter
++{
++    private const ushort TFrameworkTemplate = 61;
++
++    private readonly GenXbfTypeSystem _ts;
++    private readonly List<(string Prefix, string Ns)> _decls = [];
++    private int _nextSub = 1;
++    private XElement _root = null!;
++    private List<GNode> _rootContext = [];
++
++    public GenXbfEmitter(GenXbfTypeSystem ts)
++    {
++        _ts = ts;
++    }
++
++    public IReadOnlyList<string> XmlNamespaces => _decls.Select(d => d.Ns).ToList();
++
++    private sealed class Ctx
++    {
++        public Ctx? Parent;
++        public List<string>? Sr;
++        public List<string>? Tr;
++        public XType? TemplateTarget;
++        public VsmCtx? Vsm;
++        public bool InVsmSetters;
++        public Ctx? OuterTemplate;
++
++        public Ctx Child() => new() { Parent = this, Sr = Sr, Tr = Tr, TemplateTarget = TemplateTarget, Vsm = Vsm, OuterTemplate = OuterTemplate };
++
++        public void AddSr(string key)
++        {
++            for (Ctx? c = this; c is not null; c = c.OuterTemplate)
++            {
++                c.Sr?.AddDistinct(key);
++            }
++        }
++
++        public void AddTr(string key)
++        {
++            for (Ctx? c = this; c is not null; c = c.OuterTemplate)
++            {
++                c.Tr?.AddDistinct(key);
++            }
++        }
++    }
++
++    private sealed class VsmCtx
++    {
++        public readonly List<VsmGroup> Groups = [];
++        public readonly List<VsmState> States = [];
++        public readonly List<string> Names = [];
++        public readonly List<VsmTransition> Transitions = [];
++        public bool UnexpectedTokens;
++        public VsmGroup? Group;
++        public VsmState? State;
++    }
++
++    private sealed class VsmTransition
++    {
++        public string? To;
++        public string? From;
++        public required GNode Self;
++    }
++
++    private sealed class VsmGroup
++    {
++        public string? Name;
++        public bool HasDynamicTimelines;
++        public required GNode Self;
++    }
++
++    private sealed class VsmState
++    {
++        public string? Name;
++        public int Group;
++        public GNode? Storyboard;
++        public readonly List<GNode> Setters = [];
++    }
++
++    public GNodeList Emit(XDocument doc)
++    {
++        _root = doc.Root ?? throw new GenXbfException("The XAML document has no root element.");
++        foreach (XAttribute a in _root.Attributes())
++        {
++            if (a.IsNamespaceDeclaration)
++            {
++                _decls.Add((a.Name.Namespace == XNamespace.None ? "" : a.Name.LocalName, a.Value));
++            }
++        }
++
++        _ts.XmlNamespaces = XmlNamespaces;
++        var main = new GNodeList { Index = 0 };
++        for (int i = 0; i < _decls.Count; i++)
++        {
++            _rootContext.Add(main.Add(new GNode { Op = i == 0 ? Xbf2Opcode.PushScopeAddNamespace : Xbf2Opcode.AddNamespace, Xmlns = i, Text = _decls[i].Prefix }));
++        }
++
++        EmitObject(_root, main, new Ctx(), isRoot: true);
++        return main;
++    }
++
++    private GNodeList NewSub() => new() { Index = _nextSub++ };
++
++    private XType TypeOf(XElement e) => _ts.ResolveElement(e.Name.NamespaceName, e.Name.LocalName);
++
++    private static bool IsPropertyElement(XElement e) => e.Name.LocalName.Contains('.');
++
++    private static string? Directive(XElement e, string name) => e.Attribute(XName.Get(name, GenXbfTypeSystem.XamlNs))?.Value;
++
++    private static string? TextContent(XElement e)
++    {
++        if (e.Elements().Any())
++        {
++            return null;
++        }
++
++        string text = string.Concat(e.Nodes().OfType<XText>().Select(t => t.Value));
++        return text.Trim().Length == 0 ? null : text.Trim();
++    }
++
++    private GNode EmitObject(XElement e, GNodeList l, Ctx ctx, bool isRoot = false)
++    {
++        XType t = TypeOf(e);
++        int start = l.Nodes.Count;
++
++        if (TextContent(e) is { } text)
++        {
++            Xbf2Constant? c = TryConvert(t, text, out bool keep);
++            GNode n = l.Add(new GNode
++            {
++                Op = c is null || keep ? Xbf2Opcode.PushScopeCreateTypeWithTypeConvertedConstantBeginInit : Xbf2Opcode.PushScopeCreateTypeWithConstantBeginInit,
++                Type = t,
++                Const = c ?? Str(text),
++            });
++            EmitAttributes(e, t, l, ctx);
++            l.Add(new GNode { Op = Xbf2Opcode.EndInitPopScope });
++            return n;
++        }
++
++        GNode open = l.Add(new GNode { Op = isRoot ? Xbf2Opcode.CreateTypeBeginInit : Xbf2Opcode.PushScopeCreateTypeBeginInit, Type = t });
++        if (!isRoot)
++        {
++            // keep the scope stack for nested custom writers
++        }
++
++        Ctx inner = ctx.Child();
++        if (ctx.Vsm is { } vsm)
++        {
++            if (_ts.DerivesFrom(t, GenXbfTypeSystem.TVisualStateGroup))
++            {
++                vsm.Group = new VsmGroup { Self = open, Name = Directive(e, "Name") };
++                vsm.Groups.Add(vsm.Group);
++            }
++            else if (_ts.DerivesFrom(t, GenXbfTypeSystem.TVisualTransition))
++            {
++                vsm.Transitions.Add(new VsmTransition { Self = open, To = e.Attribute("To")?.Value, From = e.Attribute("From")?.Value });
++                if (vsm.Group is { } g)
++                {
++                    g.HasDynamicTimelines = true;
++                }
++            }
++            else if (_ts.DerivesFrom(t, GenXbfTypeSystem.TVisualState))
++            {
++                vsm.State = new VsmState { Name = Directive(e, "Name"), Group = vsm.Groups.Count - 1 };
++                vsm.States.Add(vsm.State);
++            }
++            else if (_ts.DerivesFrom(t, GenXbfTypeSystem.TSetter) && ctx.InVsmSetters)
++            {
++                vsm.State?.Setters.Add(open);
++            }
++            else if (_ts.DerivesFrom(t, GenXbfTypeSystem.TStoryboard) && vsm.State is { Storyboard: null } st && e.Parent is { } p && (p.Name.LocalName is "VisualState.Storyboard" || TypeOfOrNull(p) is { } pt && _ts.DerivesFrom(pt, GenXbfTypeSystem.TVisualState)))
++            {
++                st.Storyboard = open;
++            }
++        }
++
++        if (_ts.DerivesFrom(t, GenXbfTypeSystem.TStyle))
++        {
++            EmitStyleBody(e, t, l, inner);
++        }
++        else if (_ts.DerivesFrom(t, GenXbfTypeSystem.TResourceDictionary) && ContentChildren(e).Any())
++        {
++            EmitExplicitDictionaryBody(e, t, l, inner, isRoot, open);
++        }
++        else if (_ts.DerivesFrom(t, TFrameworkTemplate))
++        {
++            EmitTemplateBody(e, t, l, inner);
++        }
++        else
++        {
++            EmitBody(e, t, l, inner);
++        }
++
++        l.Add(new GNode { Op = Xbf2Opcode.EndInitPopScope });
++        return l.Nodes[start];
++    }
++
++    private XType? TypeOfOrNull(XElement e) => IsPropertyElement(e) ? null : _ts.TryResolveElement(e.Name.NamespaceName, e.Name.LocalName);
++
++    private static IEnumerable<XElement> ContentChildren(XElement e) => e.Elements().Where(c => !IsPropertyElement(c));
++
++    private static int Bucket(XAttribute a)
++    {
++        if (a.Name.NamespaceName == GenXbfTypeSystem.XamlNs)
++        {
++            return a.Name.LocalName switch
++            {
++                "DeferLoadStrategy" => 1,
++                "Load" => 2,
++                "Uid" => 3,
++                _ => 5,
++            };
++        }
++
++        return 9;
++    }
++
++    private void EmitAttributes(XElement e, XType t, GNodeList l, Ctx ctx, Func<XAttribute, bool>? custom = null)
++    {
++        foreach (XAttribute a in e.Attributes().Where(a => !a.IsNamespaceDeclaration).OrderBy(Bucket))
++        {
++            if (custom is not null && custom(a))
++            {
++                continue;
++            }
++
++            if (ctx.Vsm is { } vsmCtx && !IsExpectedVsmMember(t, a))
++            {
++                // GenXbf's VisualStateGroupCollection writer flags members it does not model (e.g. x:ConnectionId).
++                vsmCtx.UnexpectedTokens = true;
++            }
++
++            if (a.Name.NamespaceName == GenXbfTypeSystem.XamlNs)
++            {
++                switch (a.Name.LocalName)
++                {
++                    case "ConnectionId":
++                        l.Add(new GNode { Op = Xbf2Opcode.SetConnectionId, Const = new Xbf2Constant(Xbf2ConstantType.Signed, int.Parse(a.Value, CultureInfo.InvariantCulture)) });
++                        break;
++                    case "Name":
++                        l.Add(new GNode { Op = Xbf2Opcode.SetName, Const = Str(a.Value) });
++                        ctx.Vsm?.Names.Add(a.Value);
++                        break;
++                    case "Class":
++                    {
++                        var check = new GNode { Op = Xbf2Opcode.CheckPeerType, Text = a.Value };
++                        if (l.Nodes.Count > 0 && l.Nodes[^1].Op == Xbf2Opcode.CreateTypeBeginInit)
++                        {
++                            // GenXbf's node optimizer hoists CheckPeerType above the root object creation when adjacent.
++                            l.Nodes.Insert(l.Nodes.Count - 1, check);
++                            _rootContext.Add(check);
++                        }
++                        else
++                        {
++                            l.Add(check);
++                        }
++
++                        break;
++                    }
++
++                    case "Key":
++                    case "FieldModifier":
++                    case "ClassModifier":
++                        break;
++                    default:
++                        throw new GenXbfException($"Unsupported directive x:{a.Name.LocalName}.");
++                }
++
++                continue;
++            }
++
++            if (a.Name.NamespaceName.Length > 0 && a.Name.NamespaceName != GenXbfTypeSystem.PresentationNs && !a.Name.LocalName.Contains('.'))
++            {
++                if (a.Name.NamespaceName == "http://schemas.openxmlformats.org/markup-compatibility/2006")
++                {
++                    continue;
++                }
++
++                throw new GenXbfException($"Unsupported attribute {a.Name}.");
++            }
++
++            XProp p = ResolveAttributeProperty(e, t, a);
++            EmitPropertyText(t, p, a.Value, l, ctx);
++        }
++    }
++
++    private bool IsExpectedVsmMember(XType t, XAttribute a)
++    {
++        bool isXaml = a.Name.NamespaceName == GenXbfTypeSystem.XamlNs;
++        if (_ts.DerivesFrom(t, GenXbfTypeSystem.TVisualStateGroup) || _ts.DerivesFrom(t, GenXbfTypeSystem.TVisualState))
++        {
++            return (isXaml && a.Name.LocalName == "Name") || (!isXaml && a.Name.LocalName == "Name");
++        }
++
++        if (_ts.DerivesFrom(t, GenXbfTypeSystem.TVisualTransition))
++        {
++            return !isXaml && a.Name.LocalName is "To" or "From" or "GeneratedDuration" or "GeneratedEasingFunction";
++        }
++
++        return true;
++    }
++
++    private XProp ResolveAttributeProperty(XElement e, XType t, XAttribute a)
++    {
++        string name = a.Name.LocalName;
++        int dot = name.IndexOf('.');
++        if (dot > 0)
++        {
++            string ns = a.Name.NamespaceName.Length > 0 ? a.Name.NamespaceName : e.GetDefaultNamespace().NamespaceName;
++            XType owner = _ts.ResolveElement(ns, name[..dot]);
++            return _ts.ResolveProperty(owner, name[(dot + 1)..]) ?? throw new GenXbfException($"Unknown attached property {name}.");
++        }
++
++        return _ts.ResolveProperty(t, name) ?? throw new GenXbfException($"Unknown property {t.FullName}.{name}.");
++    }
++
++    private void EmitBody(XElement e, XType t, GNodeList l, Ctx ctx)
++    {
++        EmitAttributes(e, t, l, ctx);
++        EmitMembers(e, t, l, ctx);
++    }
++
++    private void EmitMembers(XElement e, XType t, GNodeList l, Ctx ctx, Func<XElement, bool>? skip = null)
++    {
++        bool contentDone = false;
++        foreach (XElement c in e.Elements())
++        {
++            if (skip is not null && skip(c))
++            {
++                continue;
++            }
++
++            if (IsPropertyElement(c))
++            {
++                string local = c.Name.LocalName;
++                int dot = local.IndexOf('.');
++                XType owner = _ts.ResolveElement(c.Name.NamespaceName, local[..dot]);
++                XProp p = _ts.ResolveProperty(owner, local[(dot + 1)..]) ?? throw new GenXbfException($"Unknown property element {local}.");
++                EmitMember(t, p, c.Elements().ToList(), TextContent(c), l, ctx);
++                continue;
++            }
++
++            if (contentDone)
++            {
++                continue;
++            }
++
++            contentDone = true;
++            XProp cp = _ts.ContentProperty(t) ?? throw new GenXbfException($"Type {t.FullName} has no content property.");
++            EmitMember(t, cp, ContentChildren(e).Where(x => skip is null || !skip(x)).ToList(), null, l, ctx);
++        }
++
++        if (!contentDone && !e.Elements().Any() && TextContent(e) is { } text)
++        {
++            XProp cp = _ts.ContentProperty(t) ?? throw new GenXbfException($"Type {t.FullName} has no content property for text.");
++            EmitPropertyText(t, cp, text, l, ctx);
++        }
++    }
++
++    private void EmitMember(XType owner, XProp p, List<XElement> values, string? text, GNodeList l, Ctx ctx)
++    {
++        if (values.Count == 0)
++        {
++            if (text is not null)
++            {
++                EmitPropertyText(owner, p, text, l, ctx);
++            }
++
++            return;
++        }
++
++        if (!p.IsCustom && p.Id == GenXbfTypeSystem.PVisualStateGroups)
++        {
++            EmitVisualStateGroups(p, values, l, ctx);
++            return;
++        }
++
++        XType? pt = p.Type;
++        XType first = TypeOf(values[0]);
++        if (pt is not null && _ts.DerivesFrom(pt, GenXbfTypeSystem.TResourceDictionary) && values.Count > 1)
++        {
++            EmitImplicitDictionary(p, values, l, ctx);
++            return;
++        }
++
++        Ctx inner = ctx;
++        if (!p.IsCustom && p.Id == 1558 && ctx.Vsm is not null)
++        {
++            inner = ctx.Child();
++            inner.InVsmSetters = true;
++        }
++
++        if (values.Count == 1 && (pt is null || (_ts.IsAssignable(first, pt) && !(_ts.IsCollectionOrDictionary(pt) && !_ts.IsAssignable(first, pt)))))
++        {
++            EmitObject(values[0], l, inner);
++            l.Add(new GNode { Op = Xbf2Opcode.SetValue, Prop = p });
++            return;
++        }
++
++        bool dict = pt is not null && _ts.IsDictionary(pt);
++        l.Add(new GNode { Op = Xbf2Opcode.PushScopeGetValue, Prop = p });
++        foreach (XElement v in values)
++        {
++            EmitObject(v, l, inner);
++            if (dict)
++            {
++                l.Add(new GNode { Op = Xbf2Opcode.AddToDictionaryWithKey, Const = Str(KeyOf(v)) });
++            }
++            else
++            {
++                l.Add(new GNode { Op = Xbf2Opcode.AddToCollection });
++            }
++        }
++
++        l.Add(new GNode { Op = Xbf2Opcode.PopScope });
++    }
++
++    private string KeyOf(XElement v)
++    {
++        if (Directive(v, "Key") is { } key)
++        {
++            return key;
++        }
++
++        XType t = TypeOf(v);
++        if (_ts.DerivesFrom(t, GenXbfTypeSystem.TStyle) && v.Attribute("TargetType") is { } tt)
++        {
++            return ResolveTypeName(v, tt.Value).FullName;
++        }
++
++        if (Directive(v, "Name") is { } name)
++        {
++            return name;
++        }
++
++        throw new GenXbfException($"Dictionary item {v.Name.LocalName} has no key.");
++    }
++
++    private XType ResolveTypeName(XElement scope, string text)
++    {
++        int colon = text.IndexOf(':');
++        string ns = colon > 0 ? scope.GetNamespaceOfPrefix(text[..colon])?.NamespaceName ?? throw new GenXbfException($"Unknown prefix in {text}.") : scope.GetDefaultNamespace().NamespaceName;
++        return _ts.ResolveElement(ns, colon > 0 ? text[(colon + 1)..] : text);
++    }
++
++    // ---- Resource dictionaries ----
++
++    private sealed record RdEntry(string Key, bool Implicit, GNode Token);
++
++    private void EmitImplicitDictionary(XProp p, List<XElement> values, GNodeList l, Ctx ctx)
++    {
++        l.Add(new GNode { Op = Xbf2Opcode.PushScopeGetValue, Prop = p });
++        GNodeList sub = NewSub();
++        sub.Add(new GNode { Op = Xbf2Opcode.PushScopeGetValue, Prop = p });
++        var entries = new List<RdEntry>();
++        foreach (XElement v in values)
++        {
++            GNode token = EmitObject(v, sub, ctx);
++            bool isImplicit = Directive(v, "Key") is null;
++            string key = KeyOf(v);
++            entries.Add(new RdEntry(key, isImplicit, token));
++            sub.Add(new GNode { Op = Xbf2Opcode.AddToDictionaryWithKey, Const = Str(key) });
++        }
++
++        l.Add(new GNode { Op = Xbf2Opcode.SetCustomRuntimeData, Sub = sub, RuntimeData = per => BuildRd(per, entries) });
++        l.Add(new GNode { Op = Xbf2Opcode.PopScope });
++    }
++
++    private void EmitExplicitDictionaryBody(XElement e, XType t, GNodeList l, Ctx ctx, bool isRoot, GNode open)
++    {
++        EmitAttributes(e, t, l, ctx);
++        EmitMembers(e, t, l, ctx, skip: c => !IsPropertyElement(c));
++        GNodeList sub = NewSub();
++        if (isRoot)
++        {
++            foreach (GNode n in _rootContext)
++            {
++                sub.Add(new GNode { Op = n.Op, Xmlns = n.Xmlns, Text = n.Text });
++            }
++        }
++
++        sub.Add(new GNode { Op = open.Op, Type = open.Type });
++        var entries = new List<RdEntry>();
++        foreach (XElement v in ContentChildren(e))
++        {
++            GNode token = EmitObject(v, sub, ctx);
++            entries.Add(new RdEntry(KeyOf(v), Directive(v, "Key") is null, token));
++        }
++
++        l.Add(new GNode { Op = Xbf2Opcode.SetCustomRuntimeData, Sub = sub, RuntimeData = per => BuildRd(per, entries) });
++    }
++
++    internal static int CompareKeys(string a, string b)
++    {
++        int n = Math.Min(a.Length, b.Length);
++        for (int i = 0; i < n; i++)
++        {
++            if (a[i] != b[i])
++            {
++                return b[i].CompareTo(a[i]);
++            }
++        }
++
++        return a.Length.CompareTo(b.Length);
++    }
++
++    private static Xbf2CustomRuntimeData BuildRd(GenXbfPersister per, List<RdEntry> entries)
++    {
++        var rd = new Xbf2ResourceDictionaryRuntimeData { Type = Xbf2CustomRuntimeDataType.ResourceDictionaryV3 };
++        foreach (RdEntry en in entries.Where(x => !x.Implicit).OrderBy(x => x.Key, Comparer<string>.Create(CompareKeys)))
++        {
++            rd.Resources.Add(new Xbf2ResourceEntry(new Xbf2ResourceKey(per.StrRef(en.Key)), [(uint)en.Token.Offset]));
++        }
++
++        foreach (RdEntry en in entries.Where(x => x.Implicit).OrderBy(x => x.Key, Comparer<string>.Create(CompareKeys)))
++        {
++            rd.ImplicitResources.Add(new Xbf2ResourceEntry(new Xbf2ResourceKey(per.StrRef(en.Key)), [(uint)en.Token.Offset]));
++        }
++
++        return rd;
++    }
++
++    // ---- Templates ----
++
++    private void EmitTemplateBody(XElement e, XType t, GNodeList l, Ctx ctx)
++    {
++        XType? target = null;
++        EmitAttributes(e, t, l, ctx, a =>
++        {
++            if (a.Name == "TargetType")
++            {
++                target = ResolveTypeName(e, a.Value);
++            }
++
++            return false;
++        });
++
++        List<XElement> content = ContentChildren(e).ToList();
++        EmitMembers(e, t, l, ctx, skip: c => !IsPropertyElement(c));
++        if (content.Count == 0)
++        {
++            return;
++        }
++
++        if (content.Count > 1)
++        {
++            throw new GenXbfException("A template has more than one root element.");
++        }
++
++        GNodeList sub = NewSub();
++        var inner = new Ctx { Parent = ctx, Sr = [], Tr = [], TemplateTarget = target ?? ctx.TemplateTarget, OuterTemplate = ctx.Sr is not null ? ctx : ctx.OuterTemplate };
++        EmitObject(content[0], sub, inner);
++        l.Add(new GNode
++        {
++            Op = Xbf2Opcode.SetDeferredProperty,
++            Prop = _ts.TrustedProp(GenXbfTypeSystem.PTemplate),
++            Sub = sub,
++            StaticResources = inner.Sr,
++            ThemeResources = inner.Tr,
++        });
++    }
++
++    // ---- Styles ----
++
++    private void EmitStyleBody(XElement e, XType t, GNodeList l, Ctx ctx)
++    {
++        XType? target = null;
++        if (e.Attribute("TargetType") is { } tt)
++        {
++            target = ResolveTypeName(e, tt.Value);
++        }
++
++        EmitAttributes(e, t, l, ctx);
++        GNodeList sub = NewSub();
++        sub.Add(new GNode { Op = Xbf2Opcode.PushScope });
++        var setters = new List<Func<GenXbfPersister, Xbf2StyleSetter>>();
++        IEnumerable<XElement> setterElements = ContentChildren(e).Concat(e.Elements().Where(c => c.Name.LocalName == "Style.Setters").SelectMany(c => c.Elements()));
++        foreach (XElement s in setterElements)
++        {
++            setters.Add(EmitStyleSetter(s, target, sub, ctx));
++        }
++
++        sub.Add(new GNode { Op = Xbf2Opcode.PopScope });
++        l.Add(new GNode
++        {
++            Op = Xbf2Opcode.SetCustomRuntimeData,
++            Sub = sub,
++            RuntimeData = per =>
++            {
++                var rd = new Xbf2StyleRuntimeData { Type = Xbf2CustomRuntimeDataType.StyleV2 };
++                foreach (Func<GenXbfPersister, Xbf2StyleSetter> f in setters)
++                {
++                    rd.Setters.Add(f(per));
++                }
++
++                return rd;
++            },
++        });
++    }
++
++    private Func<GenXbfPersister, Xbf2StyleSetter> EmitStyleSetter(XElement s, XType? target, GNodeList sub, Ctx ctx)
++    {
++        string propName = s.Attribute("Property")?.Value ?? throw new GenXbfException("A style setter has no Property.");
++        XProp? p = ResolveSetterProperty(s, target, propName, out XType? declaring);
++        string shortName = propName.Trim('(', ')');
++        shortName = shortName[(shortName.IndexOf('.') + 1)..];
++        if (p is { IsCustom: true })
++        {
++            // GenXbf leaves app-defined setter properties unresolved: name plus declaring type.
++            declaring = p.Declaring;
++            p = null;
++        }
++
++        var flags = p is not null ? Xbf2StyleSetterFlags.IsPropertyResolved : Xbf2StyleSetterFlags.None;
++        Xbf2StyleSetter Make(GenXbfPersister per, Xbf2StyleSetterFlags f, Xbf2Constant? c = null, GNode? token = null, string? str = null)
++        {
++            return new Xbf2StyleSetter
++            {
++                Flags = f,
++                Property = p is not null ? per.PropRef(p) : null,
++                PropertyName = p is null ? per.StrRef(shortName) : null,
++                DeclaringType = p is null ? per.TypeRef(declaring ?? target ?? throw new GenXbfException($"Setter {propName} has no target type.")) : null,
++                ConstantValue = c is { } cc ? per.Const(cc) : null,
++                Token = token is not null ? (uint)token.Offset : null,
++                StringValue = str is not null ? per.StrRef(str) : null,
++            };
++        }
++
++        XElement? valueElement = s.Elements().FirstOrDefault(c => c.Name.LocalName == "Setter.Value")?.Elements().FirstOrDefault();
++        if (valueElement is not null)
++        {
++            GNode token = EmitObject(valueElement, sub, ctx);
++            sub.Add(new GNode { Op = Xbf2Opcode.SetValue, Prop = _ts.TrustedProp(GenXbfTypeSystem.PSetterValue) });
++            return per => Make(per, flags | Xbf2StyleSetterFlags.HasObjectValue, token: token);
++        }
++
++        string value = s.Attribute("Value")?.Value ?? throw new GenXbfException($"Setter {propName} has no value.");
++        if (MarkupExtension.TryParse(value, out MarkupExtension? me))
++        {
++            XProp valueProp = _ts.TrustedProp(GenXbfTypeSystem.PSetterValue);
++            switch (me!.Name)
++            {
++                case "StaticResource":
++                {
++                    string key = me.Positional ?? me.Named["ResourceKey"];
++                    GNode token = sub.Add(new GNode { Op = Xbf2Opcode.SetValueFromStaticResource, Prop = valueProp, Const = Str(key) });
++                    ctx.AddSr(key);
++                    return per => Make(per, flags | Xbf2StyleSetterFlags.HasStaticResourceValue, token: token);
++                }
++
++                case "ThemeResource":
++                {
++                    string key = me.Positional ?? me.Named["ResourceKey"];
++                    GNode token = sub.Add(new GNode { Op = Xbf2Opcode.SetValueFromThemeResource, Prop = valueProp, Const = Str(key) });
++                    ctx.AddTr(key);
++                    return per => Make(per, flags | Xbf2StyleSetterFlags.HasThemeResourceValue, token: token);
++                }
++
++                default:
++                    throw new GenXbfException($"Unsupported markup extension {me.Name} in a style setter.");
++            }
++        }
++
++        Xbf2Constant cv = (p is not null ? TryConvert(p.Type, value, out _) : null) ?? Str(value);
++        return per => Make(per, flags | Xbf2StyleSetterFlags.HasContainerValue, c: cv);
++    }
++
++    private XProp? ResolveSetterProperty(XElement scope, XType? target, string name, out XType? declaring)
++    {
++        name = name.Trim('(', ')');
++        int dot = name.IndexOf('.');
++        if (dot > 0)
++        {
++            XType owner = ResolveTypeName(scope, name[..dot]);
++            declaring = owner;
++            return _ts.ResolveProperty(owner, name[(dot + 1)..]);
++        }
++
++        declaring = target;
++        return target is null ? null : _ts.ResolveProperty(target, name);
++    }
++
++    // ---- Visual state groups ----
++
++    private void EmitVisualStateGroups(XProp p, List<XElement> groups, GNodeList l, Ctx ctx)
++    {
++        l.Add(new GNode { Op = Xbf2Opcode.PushScopeGetValue, Prop = p });
++        GNodeList sub = NewSub();
++        sub.Add(new GNode { Op = Xbf2Opcode.PushScope });
++        GNode entire = sub.Add(new GNode { Op = Xbf2Opcode.PushScopeGetValue, Prop = p });
++        // GenXbf 26100 sometimes also lists the first group's x:ConnectionId value in SeenNameDirectives
++        // (seemingly an uninitialized "inside x:Name" flag in its name capturer). We emit the clean list.
++        var vsm = new VsmCtx();
++        Ctx inner = ctx.Child();
++        inner.Vsm = vsm;
++        foreach (XElement g in groups)
++        {
++            EmitObject(g, sub, inner);
++            sub.Add(new GNode { Op = Xbf2Opcode.AddToCollection });
++        }
++
++        sub.Add(new GNode { Op = Xbf2Opcode.PopScope });
++        l.Add(new GNode
++        {
++            Op = Xbf2Opcode.SetCustomRuntimeData,
++            Sub = sub,
++            RuntimeData = per =>
++            {
++                var rd = new Xbf2VisualStateRuntimeData
++                {
++                    Type = Xbf2CustomRuntimeDataType.VisualStateGroupCollectionV5,
++                    EntireCollectionToken = (uint)entire.Offset,
++                    UnexpectedTokens = vsm.UnexpectedTokens,
++                };
++                foreach (VsmState s in vsm.States)
++                {
++                    rd.StateToGroupMap.Add((uint)s.Group);
++                    var vs = new Xbf2VisualState
++                    {
++                        Name = per.StrRef(s.Name ?? ""),
++                        StoryboardToken = s.Storyboard is { } sb ? (uint)sb.Offset : (uint)entire.Offset,
++                        HasStoryboard = s.Storyboard is not null,
++                    };
++                    vs.DeferredSetterTokens.AddRange(s.Setters.Select(x => (uint)x.Offset));
++                    rd.States.Add(vs);
++                }
++
++                foreach (VsmGroup g in vsm.Groups)
++                {
++                    rd.Groups.Add(new Xbf2VisualStateGroup(per.StrRef(g.Name ?? ""), g.HasDynamicTimelines, (uint)g.Self.Offset));
++                }
++
++                for (int i = 0; i < vsm.Transitions.Count; i++)
++                {
++                    VsmTransition tr = vsm.Transitions[i];
++                    rd.Transitions.Add(new Xbf2VisualTransition(per.StrRef(tr.To ?? ""), per.StrRef(tr.From ?? ""), (uint)tr.Self.Offset));
++                }
++
++                for (int i = 0; i < vsm.Transitions.Count; i++)
++                {
++                    VsmTransition tr = vsm.Transitions[i];
++                    rd.TransitionLookup.Add(new Xbf2TransitionLookupEntry(StateIndex(tr.From), StateIndex(tr.To), (uint)i));
++                }
++
++                uint StateIndex(string? name)
++                {
++                    int idx = name is null ? -1 : vsm.States.FindIndex(x => x.Name == name);
++                    return idx < 0 ? uint.MaxValue : (uint)idx;
++                }
++
++                foreach (string n in vsm.Names)
++                {
++                    rd.SeenNameDirectives.Add(per.StrRef(n));
++                }
++
++                return rd;
++            },
++        });
++        l.Add(new GNode { Op = Xbf2Opcode.PopScope });
++    }
++
++    // ---- Values ----
++
++    private static Xbf2Constant Str(string s) => new(Xbf2ConstantType.SharedString, new GStr(s));
++
++    private void EmitPropertyText(XType owner, XProp p, string value, GNodeList l, Ctx ctx)
++    {
++        if (MarkupExtension.TryParse(value, out MarkupExtension? me))
++        {
++            EmitMarkupExtension(owner, p, me!, l, ctx);
++            return;
++        }
++
++        if (value.StartsWith("{}", StringComparison.Ordinal))
++        {
++            value = value[2..];
++        }
++
++        XType? pt = p.Type;
++        if (pt is { IsCustom: false, Id: GenXbfTypeSystem.TTypeName })
++        {
++            l.Add(new GNode { Op = Xbf2Opcode.SetValueTypeConvertedResolvedType, Prop = p, Type = ResolveTypeName(_root, value) });
++            return;
++        }
++
++        Xbf2Constant? c = TryConvert(pt, value, out bool keep);
++        if (c is null)
++        {
++            l.Add(new GNode { Op = Xbf2Opcode.SetValueTypeConvertedConstant, Prop = p, Const = Str(value) });
++        }
++        else
++        {
++            l.Add(new GNode { Op = keep ? Xbf2Opcode.SetValueTypeConvertedConstant : Xbf2Opcode.SetValueConstant, Prop = p, Const = c });
++        }
++    }
++
++    private void EmitMarkupExtension(XType owner, XProp p, MarkupExtension me, GNodeList l, Ctx ctx)
++    {
++        switch (me.Name)
++        {
++            case "StaticResource":
++            {
++                string key = me.Positional ?? me.Named["ResourceKey"];
++                l.Add(new GNode { Op = Xbf2Opcode.SetValueFromStaticResource, Prop = p, Const = Str(key) });
++                ctx.AddSr(key);
++                return;
++            }
++
++            case "ThemeResource":
++            {
++                string key = me.Positional ?? me.Named["ResourceKey"];
++                l.Add(new GNode { Op = Xbf2Opcode.SetValueFromThemeResource, Prop = p, Const = Str(key) });
++                ctx.AddTr(key);
++                return;
++            }
++
++            case "TemplateBinding":
++            {
++                string name = me.Positional ?? me.Named["Property"];
++                XType target = ctx.TemplateTarget ?? throw new GenXbfException("TemplateBinding outside a ControlTemplate with a TargetType.");
++                XProp? src = _ts.ResolveProperty(target, name);
++                if (src is { IsCustom: false })
++                {
++                    // Framework source property: a direct template binding (GenXbf does not check type compatibility).
++                    l.Add(new GNode { Op = Xbf2Opcode.SetValueFromTemplateBinding, Prop = p, Prop2 = src });
++                    return;
++                }
++
++                l.Add(new GNode { Op = Xbf2Opcode.PushScopeCreateTypeBeginInit, Type = _ts.Trusted(GenXbfTypeSystem.TTemplateBinding) });
++                l.Add(new GNode { Op = Xbf2Opcode.SetValueTypeConvertedConstant, Prop = _ts.TrustedProp(481), Const = Str(name) });
++                l.Add(new GNode { Op = Xbf2Opcode.EndInitPopScope });
++                l.Add(new GNode { Op = Xbf2Opcode.SetValueFromMarkupExtension, Prop = p });
++                return;
++            }
++
++            case "Binding":
++            {
++                XType bt = _ts.Trusted(GenXbfTypeSystem.TBinding);
++                l.Add(new GNode { Op = Xbf2Opcode.PushScopeCreateTypeBeginInit, Type = bt });
++                if (me.Positional is { } path)
++                {
++                    EmitPropertyText(bt, _ts.ResolveProperty(bt, "Path")!, path, l, ctx);
++                }
++
++                foreach ((string k, string v) in me.NamedOrdered)
++                {
++                    EmitPropertyText(bt, _ts.ResolveProperty(bt, k) ?? throw new GenXbfException($"Unknown Binding property {k}."), v, l, ctx);
++                }
++
++                l.Add(new GNode { Op = Xbf2Opcode.EndInitPopScope });
++                l.Add(new GNode { Op = Xbf2Opcode.SetValueFromMarkupExtension, Prop = p });
++                return;
++            }
++
++            case "x:Null":
++                l.Add(new GNode { Op = Xbf2Opcode.SetValueConstant, Prop = p, Const = Xbf2Constant.NullString });
++                return;
++
++            default:
++                throw new GenXbfException($"Unsupported markup extension {{{me.Name}}}.");
++        }
++    }
++
++    private Xbf2Constant? TryConvert(XType? t, string text, out bool keepTypeConvert)
++    {
++        keepTypeConvert = false;
++        if (t is null)
++        {
++            return Str(text);
++        }
++
++        XType? trusted = t.IsCustom ? null : t;
++        if (trusted is null)
++        {
++            return null;
++        }
++
++        string s = text.Trim();
++        switch (trusted.Id)
++        {
++            case GenXbfTypeSystem.TString:
++            case GenXbfTypeSystem.TObject:
++                return text.Length == 0 ? Xbf2Constant.NullString : Str(text);
++            case GenXbfTypeSystem.TInt32:
++                return int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int i) ? new Xbf2Constant(Xbf2ConstantType.Signed, i) : null;
++            case GenXbfTypeSystem.TBoolean:
++                return bool.TryParse(s, out bool b) ? (b ? Xbf2Constant.True : Xbf2Constant.False) : null;
++            case GenXbfTypeSystem.TDouble:
++            case GenXbfTypeSystem.TLength:
++                return TryDouble(s, out float f) ? new Xbf2Constant(Xbf2ConstantType.Float, f) : null;
++            case GenXbfTypeSystem.TThickness:
++            {
++                float[]? v = Floats(s);
++                return v?.Length switch
++                {
++                    1 => new Xbf2Constant(Xbf2ConstantType.Thickness, new XbfThickness(v[0], v[0], v[0], v[0])),
++                    2 => new Xbf2Constant(Xbf2ConstantType.Thickness, new XbfThickness(v[0], v[1], v[0], v[1])),
++                    4 => new Xbf2Constant(Xbf2ConstantType.Thickness, new XbfThickness(v[0], v[1], v[2], v[3])),
++                    _ => null,
++                };
++            }
++
++            case GenXbfTypeSystem.TGridLength:
++                if (string.Equals(s, "Auto", StringComparison.OrdinalIgnoreCase))
++                {
++                    return new Xbf2Constant(Xbf2ConstantType.GridLength, new XbfGridLength(0, 1));
++                }
++
++                if (s.EndsWith('*'))
++                {
++                    string n = s[..^1];
++                    return n.Length == 0 ? new Xbf2Constant(Xbf2ConstantType.GridLength, new XbfGridLength(2, 1))
++                        : TryDouble(n, out float sv) ? new Xbf2Constant(Xbf2ConstantType.GridLength, new XbfGridLength(2, sv)) : null;
++                }
++
++                return TryDouble(s, out float px) ? new Xbf2Constant(Xbf2ConstantType.GridLength, new XbfGridLength(1, px)) : null;
++            case GenXbfTypeSystem.TColor:
++                return TryColor(s, out uint col) ? new Xbf2Constant(Xbf2ConstantType.Color, col) : null;
++            case GenXbfTypeSystem.TBrush:
++                keepTypeConvert = true;
++                return TryColor(s, out uint bc) ? new Xbf2Constant(Xbf2ConstantType.Color, bc) : null;
++            case GenXbfTypeSystem.TKeyTime:
++                keepTypeConvert = true;
++                return TimeSpan.TryParse(s, CultureInfo.InvariantCulture, out TimeSpan ts) ? new Xbf2Constant(Xbf2ConstantType.Float, (float)ts.TotalSeconds) : null;
++        }
++
++        if (_ts.Schema.IsEnum(trusted.Id))
++        {
++            return _ts.Schema.TryParseEnum(trusted.Id, s, out uint ev) ? new Xbf2Constant(Xbf2ConstantType.Enum, new Xbf2EnumValue(trusted.Id, ev)) : null;
++        }
++
++        return null;
++    }
++
++    private static bool TryDouble(string s, out float f)
++    {
++        if (string.Equals(s, "Auto", StringComparison.OrdinalIgnoreCase))
++        {
++            f = float.NaN;
++            return true;
++        }
++
++        bool ok = double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double d);
++        f = (float)d;
++        return ok;
++    }
++
++    private static float[]? Floats(string s)
++    {
++        string[] parts = s.Split([',', ' '], StringSplitOptions.RemoveEmptyEntries);
++        var r = new float[parts.Length];
++        for (int i = 0; i < parts.Length; i++)
++        {
++            if (!TryDouble(parts[i], out r[i]))
++            {
++                return null;
++            }
++        }
++
++        return r;
++    }
++
++    private static bool TryColor(string s, out uint argb)
++    {
++        argb = 0;
++        if (s.StartsWith('#'))
++        {
++            string h = s[1..];
++            if (!uint.TryParse(h, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint v))
++            {
++                return false;
++            }
++
++            switch (h.Length)
++            {
++                case 8: argb = v; return true;
++                case 6: argb = 0xFF000000 | v; return true;
++                case 4:
++                    argb = Expand(v >> 12) << 24 | Expand(v >> 8) << 16 | Expand(v >> 4) << 8 | Expand(v);
++                    return true;
++                case 3:
++                    argb = 0xFF000000 | Expand(v >> 8) << 16 | Expand(v >> 4) << 8 | Expand(v);
++                    return true;
++                default: return false;
++            }
++        }
++
++        System.Drawing.Color c = System.Drawing.Color.FromName(s);
++        if (!c.IsKnownColor || c.IsSystemColor)
++        {
++            return false;
++        }
++
++        argb = (uint)c.ToArgb();
++        return true;
++
++        static uint Expand(uint n) => (n & 0xF) * 0x11;
++    }
++}
++
++internal sealed class MarkupExtension
++{
++    public required string Name;
++    public string? Positional;
++    public Dictionary<string, string> Named { get; } = new(StringComparer.Ordinal);
++    public List<(string Key, string Value)> NamedOrdered { get; } = [];
++
++    public static bool TryParse(string text, out MarkupExtension? me)
++    {
++        me = null;
++        string s = text.Trim();
++        if (!s.StartsWith('{') || s.StartsWith("{}", StringComparison.Ordinal) || !s.EndsWith('}'))
++        {
++            return false;
++        }
++
++        s = s[1..^1].Trim();
++        int sp = 0;
++        while (sp < s.Length && !char.IsWhiteSpace(s[sp]) && s[sp] != ',')
++        {
++            sp++;
++        }
++
++        me = new MarkupExtension { Name = s[..sp] };
++        string rest = s[sp..].Trim();
++        var parts = new List<string>();
++        int depth = 0, startIndex = 0;
++        for (int i = 0; i < rest.Length; i++)
++        {
++            if (rest[i] == '{') depth++;
++            else if (rest[i] == '}') depth--;
++            else if (rest[i] == ',' && depth == 0)
++            {
++                parts.Add(rest[startIndex..i]);
++                startIndex = i + 1;
++            }
++        }
++
++        if (rest.Length > 0)
++        {
++            parts.Add(rest[startIndex..]);
++        }
++
++        foreach (string raw in parts)
++        {
++            string part = raw.Trim();
++            int eq = part.IndexOf('=');
++            int brace = part.IndexOf('{');
++            if (eq > 0 && (brace < 0 || eq < brace))
++            {
++                string k = part[..eq].Trim(), v = part[(eq + 1)..].Trim();
++                me.Named[k] = v;
++                me.NamedOrdered.Add((k, v));
++            }
++            else
++            {
++                me.Positional = part;
++            }
++        }
++
++        return true;
++    }
++}
++
++internal static class ListExtensions
++{
++    public static void AddDistinct(this List<string> list, string value)
++    {
++        if (!list.Contains(value))
++        {
++            list.Add(value);
++        }
++    }
++}
+diff --git a/XbfKit/Compilation/GenXbf/GenXbfMetadata.cs b/XbfKit/Compilation/GenXbf/GenXbfMetadata.cs
+new file mode 100644
+index 0000000..a699460
+--- /dev/null
++++ b/XbfKit/Compilation/GenXbf/GenXbfMetadata.cs
+@@ -0,0 +1,410 @@
++using XbfKit.Schema;
++
++namespace XbfKit.Compilation.GenXbf;
++
++/// <summary>Describes a XAML type that is not part of the trusted framework schema (an app or library type).</summary>
++public interface IGenXbfTypeInfo
++{
++    /// <summary>Gets the fully qualified type name, for example <c>MyApp.Controls.Panel</c> or <c>Windows.UI.Xaml.Controls.UserControl</c>.</summary>
++    string FullName { get; }
++
++    /// <summary>Gets the base type, or <see langword="null"/>.</summary>
++    IGenXbfTypeInfo? BaseType { get; }
++
++    /// <summary>Gets the name of the content property declared on this type itself, or <see langword="null"/>.</summary>
++    string? ContentPropertyName { get; }
++
++    /// <summary>Gets whether the type is a collection.</summary>
++    bool IsCollection { get; }
++
++    /// <summary>Gets whether the type is a dictionary.</summary>
++    bool IsDictionary { get; }
++
++    /// <summary>Gets a member by name, or <see langword="null"/>.</summary>
++    IGenXbfMemberInfo? GetMember(string name);
++}
++
++/// <summary>Describes a member of an <see cref="IGenXbfTypeInfo"/>.</summary>
++public interface IGenXbfMemberInfo
++{
++    /// <summary>Gets the member name.</summary>
++    string Name { get; }
++
++    /// <summary>Gets the fully qualified name of the member value type.</summary>
++    string? TypeFullName { get; }
++
++    /// <summary>Gets the fully qualified name of the declaring type.</summary>
++    string? DeclaringTypeFullName { get; }
++}
++
++/// <summary>Resolves non-framework XAML types by full name.</summary>
++public interface IGenXbfMetadataProvider
++{
++    /// <summary>Gets a type by full name, or <see langword="null"/> when it is unknown.</summary>
++    IGenXbfTypeInfo? GetType(string fullName);
++}
++
++internal sealed class XType
++{
++    public ushort Id;
++    public required string Name;
++    public required string FullName;
++    public int XmlnsIndex = -1;
++    public IGenXbfTypeInfo? Info;
++    public XType? Base;
++
++    public bool IsCustom => Id == 0;
++
++    public override string ToString() => IsCustom ? FullName : $"T{Id}:{Name}";
++}
++
++internal sealed class XProp
++{
++    public ushort Id;
++    public required string Name;
++    public required XType Declaring;
++    public XType? Type;
++
++    public bool IsCustom => Id == 0;
++
++    public override string ToString() => IsCustom ? $"{Declaring.Name}.{Name}" : $"P{Id}:{Name}";
++}
++
++/// <summary>Merges the trusted WUX schema with app metadata, the way GenXbf sees types.</summary>
++internal sealed class GenXbfTypeSystem
++{
++    internal const string PresentationNs = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
++    internal const string XamlNs = "http://schemas.microsoft.com/winfx/2006/xaml";
++
++    internal const ushort TObject = 8, TTypeName = 10, TBoolean = 36, TBrush = 37, TColor = 42, TCornerRadius = 46,
++        TDpProxy = 50, TDouble = 52, TGridLength = 65, TInt32 = 76, TLength = 80, TString = 113, TStyle = 114,
++        TThickness = 124, TVisualState = 137, TVisualStateGroup = 138, TControlTemplate = 191, TDataTemplate = 194,
++        TKeyTime = 228, TSetter = 263, TResourceDictionary = 371, TStoryboard = 393, TTemplateBinding = 272,
++        TBinding = 564, TVisualTransition = 140;
++
++    internal const ushort PSetterValue = 475, PSetterProperty = 474, PSetterTarget = 1562, PStyleTargetType = 247,
++        PStyleBasedOn = 244, PTemplate = 117, PVisualStateGroups = 326;
++
++    private static readonly Dictionary<string, string> ContentProperties = new(StringComparer.Ordinal)
++    {
++        ["Windows.UI.Xaml.Controls.Panel"] = "Children",
++        ["Windows.UI.Xaml.Controls.Border"] = "Child",
++        ["Windows.UI.Xaml.Controls.Viewbox"] = "Child",
++        ["Windows.UI.Xaml.Controls.Primitives.Popup"] = "Child",
++        ["Windows.UI.Xaml.Controls.ContentControl"] = "Content",
++        ["Windows.UI.Xaml.Controls.UserControl"] = "Content",
++        ["Windows.UI.Xaml.Controls.ContentPresenter"] = "Content",
++        ["Windows.UI.Xaml.Controls.TextBlock"] = "Inlines",
++        ["Windows.UI.Xaml.Controls.RichTextBlock"] = "Blocks",
++        ["Windows.UI.Xaml.Documents.Span"] = "Inlines",
++        ["Windows.UI.Xaml.Documents.Paragraph"] = "Inlines",
++        ["Windows.UI.Xaml.Documents.Run"] = "Text",
++        ["Windows.UI.Xaml.Controls.ItemsControl"] = "Items",
++        ["Windows.UI.Xaml.Style"] = "Setters",
++        ["Windows.UI.Xaml.Setter"] = "Value",
++        ["Windows.UI.Xaml.VisualState"] = "Storyboard",
++        ["Windows.UI.Xaml.VisualTransition"] = "Storyboard",
++        ["Windows.UI.Xaml.VisualStateGroup"] = "States",
++        ["Windows.UI.Xaml.Media.Animation.Storyboard"] = "Children",
++        ["Windows.UI.Xaml.Media.Animation.DoubleAnimationUsingKeyFrames"] = "KeyFrames",
++        ["Windows.UI.Xaml.Media.Animation.ColorAnimationUsingKeyFrames"] = "KeyFrames",
++        ["Windows.UI.Xaml.Media.Animation.ObjectAnimationUsingKeyFrames"] = "KeyFrames",
++        ["Windows.UI.Xaml.Media.GradientBrush"] = "GradientStops",
++        ["Windows.UI.Xaml.Media.TransformGroup"] = "Children",
++        ["Windows.UI.Xaml.FrameworkTemplate"] = "Template",
++        ["Windows.UI.Xaml.Controls.Page"] = "Content",
++        ["Windows.UI.Xaml.Controls.Primitives.FlyoutBase"] = "Content",
++        ["Windows.UI.Xaml.Controls.Flyout"] = "Content",
++        ["Windows.UI.Xaml.Controls.PathIcon"] = "Data",
++    };
++
++    private readonly XbfTrustedSchema _schema;
++    private readonly IGenXbfMetadataProvider? _provider;
++    private readonly Dictionary<ushort, XType> _trusted = [];
++    private readonly Dictionary<string, XType> _custom = new(StringComparer.Ordinal);
++    private readonly Dictionary<(XType, string), XProp?> _props = [];
++
++    public GenXbfTypeSystem(XbfTrustedSchema schema, IGenXbfMetadataProvider? provider)
++    {
++        _schema = schema;
++        _provider = provider;
++    }
++
++    public XbfTrustedSchema Schema => _schema;
++
++    public IReadOnlyList<string> XmlNamespaces { get; set; } = [];
++
++    public XType Trusted(ushort id)
++    {
++        if (_trusted.TryGetValue(id, out XType? t))
++        {
++            return t;
++        }
++
++        XbfTrustedType tt = _schema.GetType(id) ?? throw new InvalidOperationException($"Unknown trusted type {id}.");
++        t = new XType { Id = id, Name = tt.Name, FullName = tt.FullName };
++        _trusted[id] = t;
++        if (tt.BaseTypeId != 0 && tt.BaseTypeId != id)
++        {
++            t.Base = Trusted(tt.BaseTypeId);
++        }
++
++        return t;
++    }
++
++    public XType ResolveElement(string ns, string local)
++    {
++        return TryResolveElement(ns, local) ?? throw new GenXbfException($"Unknown XAML type {{{ns}}}{local}.");
++    }
++
++    public XType? TryResolveElement(string ns, string local)
++    {
++        if (ns == PresentationNs)
++        {
++            foreach (ushort id in _schema.GetTypeIdsByName(local))
++            {
++                XbfTrustedType tt = _schema.GetType(id)!.Value;
++                if (tt.FullName.StartsWith("Windows.UI.Xaml.", StringComparison.Ordinal) || tt.FullName.StartsWith("Windows.UI.Text.", StringComparison.Ordinal))
++                {
++                    return Trusted(id);
++                }
++            }
++
++            return null;
++        }
++
++        if (ns == XamlNs)
++        {
++            return local switch
++            {
++                "Double" => Trusted(TDouble),
++                "Int32" => Trusted(TInt32),
++                "String" => Trusted(TString),
++                "Boolean" => Trusted(TBoolean),
++                "Object" => Trusted(TObject),
++                _ => null,
++            };
++        }
++
++        if (ns.StartsWith("using:", StringComparison.Ordinal))
++        {
++            string fullName = ns["using:".Length..] + "." + local;
++            return ResolveFullName(fullName, ns);
++        }
++
++        return null;
++    }
++
++    public XType? ResolveFullName(string fullName, string? xmlns = null)
++    {
++        if (_custom.TryGetValue(fullName, out XType? c))
++        {
++            return c;
++        }
++
++        if (fullName.StartsWith("Windows.", StringComparison.Ordinal) && _schema.TryGetTypeIdByFullName(fullName, out ushort tid))
++        {
++            return Trusted(tid);
++        }
++
++        switch (fullName)
++        {
++            case "System.String": return Trusted(TString);
++            case "System.Object": return Trusted(TObject);
++            case "System.Double": return Trusted(TDouble);
++            case "System.Int32": return Trusted(TInt32);
++            case "System.Boolean": return Trusted(TBoolean);
++        }
++
++        IGenXbfTypeInfo? info = _provider?.GetType(fullName);
++        if (info is null)
++        {
++            return null;
++        }
++
++        int dot = fullName.LastIndexOf('.');
++        xmlns ??= "using:" + (dot > 0 ? fullName[..dot] : "");
++        c = new XType
++        {
++            Name = dot >= 0 ? fullName[(dot + 1)..] : fullName,
++            FullName = fullName,
++            Info = info,
++            XmlnsIndex = IndexOfXmlns(xmlns),
++        };
++        _custom[fullName] = c;
++        if (info.BaseType is { } b)
++        {
++            c.Base = ResolveFullName(b.FullName);
++        }
++
++        return c;
++    }
++
++    private int IndexOfXmlns(string xmlns)
++    {
++        for (int i = 0; i < XmlNamespaces.Count; i++)
++        {
++            if (XmlNamespaces[i] == xmlns)
++            {
++                return i;
++            }
++        }
++
++        return -1;
++    }
++
++    public XType? TrustedAncestor(XType t)
++    {
++        for (XType? c = t; c is not null; c = c.Base)
++        {
++            if (!c.IsCustom)
++            {
++                return c;
++            }
++        }
++
++        return null;
++    }
++
++    public XProp? ResolveProperty(XType owner, string name)
++    {
++        if (_props.TryGetValue((owner, name), out XProp? cached))
++        {
++            return cached;
++        }
++
++        XProp? result = null;
++        XType? trusted = TrustedAncestor(owner);
++        if (trusted is not null && _schema.TryGetPropertyIdOnType(trusted.Id, name, out ushort pid))
++        {
++            result = TrustedProp(pid);
++        }
++        else
++        {
++            for (XType? c = owner; c is not null && c.IsCustom && result is null; c = c.Base)
++            {
++                IGenXbfMemberInfo? m = c.Info!.GetMember(name);
++                if (m is null)
++                {
++                    continue;
++                }
++
++                XType declaring = (m.DeclaringTypeFullName is { } d ? ResolveFullName(d) : null) ?? c;
++                result = new XProp
++                {
++                    Name = name,
++                    Declaring = declaring,
++                    Type = m.TypeFullName is { } tn ? ResolveFullName(tn) : null,
++                };
++            }
++        }
++
++        _props[(owner, name)] = result;
++        return result;
++    }
++
++    public XProp TrustedProp(ushort id)
++    {
++        XbfTrustedProperty tp = _schema.GetProperty(id)!.Value;
++        return new XProp
++        {
++            Id = id,
++            Name = tp.Name,
++            Declaring = Trusted(tp.DeclaringTypeId),
++            Type = tp.PropertyTypeId != 0 ? Trusted(tp.PropertyTypeId) : null,
++        };
++    }
++
++    public bool IsAssignable(XType from, XType to)
++    {
++        if (!to.IsCustom && to.Id == TObject)
++        {
++            return true;
++        }
++
++        for (XType? c = from; c is not null; c = c.Base)
++        {
++            if (ReferenceEquals(c, to) || (!c.IsCustom && !to.IsCustom && c.Id == to.Id))
++            {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    public bool IsCollectionOrDictionary(XType t)
++    {
++        for (XType? c = t; c is not null; c = c.Base)
++        {
++            if (c.IsCustom)
++            {
++                if (c.Info!.IsCollection || c.Info.IsDictionary)
++                {
++                    return true;
++                }
++            }
++            else if ((_schema.GetType(c.Id)!.Value.Flags & (XbfTrustedTypeFlags.IsCollection | XbfTrustedTypeFlags.IsDictionary)) != 0)
++            {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    public bool IsDictionary(XType t)
++    {
++        for (XType? c = t; c is not null; c = c.Base)
++        {
++            if (c.IsCustom ? c.Info!.IsDictionary : (_schema.GetType(c.Id)!.Value.Flags & XbfTrustedTypeFlags.IsDictionary) != 0)
++            {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    public bool DerivesFrom(XType t, ushort id)
++    {
++        for (XType? c = t; c is not null; c = c.Base)
++        {
++            if (!c.IsCustom && c.Id == id)
++            {
++                return true;
++            }
++        }
++
++        return false;
++    }
++
++    public XProp? ContentProperty(XType t)
++    {
++        for (XType? c = t; c is not null; c = c.Base)
++        {
++            if (c.IsCustom)
++            {
++                if (c.Info!.ContentPropertyName is { } cp)
++                {
++                    return ResolveProperty(t, cp);
++                }
++            }
++            else if (ContentProperties.TryGetValue(c.FullName, out string? name))
++            {
++                return ResolveProperty(t, name);
++            }
++        }
++
++        return null;
++    }
++}
++
++/// <summary>Reports XAML that the GenXbf-compatible compiler cannot translate.</summary>
++public sealed class GenXbfException : Exception
++{
++    /// <summary>Creates the exception.</summary>
++    public GenXbfException(string message) : base(message)
++    {
++    }
++}
+diff --git a/XbfKit/Compilation/GenXbf/GenXbfPersister.cs b/XbfKit/Compilation/GenXbf/GenXbfPersister.cs
+new file mode 100644
+index 0000000..126fd1d
+--- /dev/null
++++ b/XbfKit/Compilation/GenXbf/GenXbfPersister.cs
+@@ -0,0 +1,286 @@
++using System.Security.Cryptography;
++using System.Text;
++using XbfKit.IO;
++
++namespace XbfKit.Compilation.GenXbf;
++
++/// <summary>A string constant whose table id (or inline form) is chosen when persisted.</summary>
++internal sealed record GStr(string Value);
++
++/// <summary>One GenXbf object-writer node, before ids are assigned.</summary>
++internal sealed class GNode
++{
++    public required Xbf2Opcode Op;
++    public XType? Type;
++    public XProp? Prop;
++    public XProp? Prop2;
++    public Xbf2Constant? Const;
++    public string? Text;
++    public int Xmlns = -1;
++    public GNodeList? Sub;
++    public List<string>? StaticResources;
++    public List<string>? ThemeResources;
++    public Func<GenXbfPersister, Xbf2CustomRuntimeData>? RuntimeData;
++    public int Offset = -1;
++
++    public override string ToString() => $"{Op} {Type} {Prop} {Const}";
++}
++
++internal sealed class GNodeList
++{
++    public required int Index;
++    public List<GNode> Nodes { get; } = [];
++
++    public GNode Add(GNode n)
++    {
++        Nodes.Add(n);
++        return n;
++    }
++}
++
++/// <summary>Assigns metadata ids in GenXbf persist order and writes XBF 2.1 substreams.</summary>
++internal sealed class GenXbfPersister
++{
++    private readonly XbfMetadata _metadata = new();
++    private readonly Dictionary<string, int> _strings = new(StringComparer.Ordinal);
++    private readonly Dictionary<XType, int> _types = [];
++    private readonly Dictionary<(XType, string), int> _props = [];
++    private readonly SortedDictionary<int, Xbf2Substream> _substreams = [];
++    private readonly IReadOnlyList<string> _xmlns;
++
++    public GenXbfPersister(IReadOnlyList<string> xmlns)
++    {
++        _xmlns = xmlns;
++    }
++
++    public XbfDocument Persist(GNodeList root, byte[] hash)
++    {
++        PersistList(root);
++        var nodes = new Xbf2NodeData();
++        int expected = 0;
++        foreach ((int index, Xbf2Substream s) in _substreams)
++        {
++            if (index != expected++)
++            {
++                throw new InvalidOperationException($"Substream {expected - 1} was never persisted.");
++            }
++
++            nodes.Substreams.Add(s);
++        }
++
++        return new XbfDocument { Version = XbfVersion.Version2_1, Metadata = _metadata, Hash = hash, Nodes = nodes };
++    }
++
++    public static byte[] HashSource(byte[] source)
++    {
++        // GenXbf hashes the source file as checked out on Windows (CRLF line endings).
++        var normalized = new List<byte>(source.Length + source.Length / 20);
++        for (int i = 0; i < source.Length; i++)
++        {
++            if (source[i] == (byte)'\n' && (i == 0 || source[i - 1] != (byte)'\r'))
++            {
++                normalized.Add((byte)'\r');
++            }
++
++            normalized.Add(source[i]);
++        }
++
++        byte[] digest = SHA256.HashData(normalized.ToArray());
++        return Encoding.ASCII.GetBytes(Convert.ToHexString(digest));
++    }
++
++    public ushort Str(string s)
++    {
++        if (!_strings.TryGetValue(s, out int id))
++        {
++            id = _metadata.Strings.Count;
++            _metadata.Strings.Add(s);
++            _strings[s] = id;
++        }
++
++        return checked((ushort)id);
++    }
++
++    public Xbf2Reference StrRef(string s) => new(Str(s), false);
++
++    public Xbf2Reference TypeRef(XType t)
++    {
++        if (!t.IsCustom)
++        {
++            return new Xbf2Reference(t.Id, true);
++        }
++
++        if (!_types.TryGetValue(t, out int id))
++        {
++            if (t.XmlnsIndex < 0)
++            {
++                throw new GenXbfException($"Type {t.FullName} is not in a declared XML namespace.");
++            }
++
++            ushort name = Str(t.Name);
++            id = _metadata.Types.Count;
++            _metadata.Types.Add(new XbfTypeEntry(XbfTypeFlags.IsUnknown, (uint)t.XmlnsIndex, name));
++            _types[t] = id;
++        }
++
++        return new Xbf2Reference((ushort)id, false);
++    }
++
++    public Xbf2Reference PropRef(XProp p)
++    {
++        if (!p.IsCustom)
++        {
++            return new Xbf2Reference(p.Id, true);
++        }
++
++        if (!_props.TryGetValue((p.Declaring, p.Name), out int id))
++        {
++            Xbf2Reference declaring = TypeRef(p.Declaring);
++            ushort name = Str(p.Name);
++            id = _metadata.Properties.Count;
++            _metadata.Properties.Add(new XbfPropertyEntry(XbfPropertyFlags.IsUnknown, declaring.ObjectId, name));
++            _props[(p.Declaring, p.Name)] = id;
++        }
++
++        return new Xbf2Reference((ushort)id, false);
++    }
++
++    public Xbf2Constant Const(Xbf2Constant c)
++    {
++        if (c.Data is GStr g)
++        {
++            string s = g.Value;
++            bool unique = s.Length > 64 || (s.Length > 2 && (char.IsAsciiDigit(s[0]) || char.IsAsciiDigit(s[1]) || char.IsAsciiDigit(s[2])));
++            return unique
++                ? new Xbf2Constant(Xbf2ConstantType.UniqueString, s)
++                : new Xbf2Constant(Xbf2ConstantType.SharedString, StrRef(s));
++        }
++
++        return c;
++    }
++
++    private void PersistList(GNodeList list)
++    {
++        var decoded = new Xbf2DecodedSubstream();
++        int offset = 0;
++        foreach (GNode n in list.Nodes)
++        {
++            if (n.Sub is not null)
++            {
++                PersistList(n.Sub);
++            }
++
++            n.Offset = offset;
++            Xbf2Instruction ins = Build(n, offset);
++            decoded.Instructions.Add(ins);
++            offset += Xbf2InstructionEncoder.EncodeInstructions([ins]).Length;
++        }
++
++        decoded = new Xbf2DecodedSubstream { NodeLength = offset };
++        foreach (GNode n in list.Nodes)
++        {
++            decoded.Instructions.Add(_built[n]);
++        }
++
++        _substreams[list.Index] = Xbf2Substream.Encode(decoded);
++    }
++
++    private readonly Dictionary<GNode, Xbf2Instruction> _built = [];
++
++    private Xbf2Instruction Build(GNode n, int offset)
++    {
++        Xbf2Reference? type = null, prop = null, prop2 = null;
++        Xbf2Constant? constant = null;
++        Xbf2Segment? segment = null;
++        switch (n.Op)
++        {
++            case Xbf2Opcode.PushScopeAddNamespace:
++            case Xbf2Opcode.AddNamespace:
++                prop2 = new Xbf2Reference(EnsureXmlns(n.Xmlns), false);
++                break;
++            case Xbf2Opcode.SetValueTypeConvertedResolvedType:
++                prop = PropRef(n.Prop!);
++                type = TypeRef(n.Type!);
++                break;
++            case Xbf2Opcode.SetValueTypeConvertedResolvedProperty:
++            case Xbf2Opcode.SetValueFromTemplateBinding:
++                prop = PropRef(n.Prop!);
++                prop2 = PropRef(n.Prop2!);
++                break;
++            case Xbf2Opcode.SetDeferredProperty:
++            case Xbf2Opcode.SetCustomRuntimeData:
++                if (n.Prop is not null)
++                {
++                    prop = PropRef(n.Prop);
++                }
++
++                var seg = new Xbf2Segment
++                {
++                    TargetSubstream = (uint)n.Sub!.Index,
++                    RuntimeData = null,
++                };
++                foreach (string s in n.StaticResources ?? [])
++                {
++                    seg.StaticResources.Add(StrRef(s));
++                }
++
++                foreach (string s in n.ThemeResources ?? [])
++                {
++                    seg.ThemeResources.Add(StrRef(s));
++                }
++
++                if (n.RuntimeData is not null)
++                {
++                    Xbf2CustomRuntimeData rd = n.RuntimeData(this);
++                    var withRd = new Xbf2Segment { TargetSubstream = seg.TargetSubstream, RuntimeData = rd };
++                    withRd.StaticResources.AddRange(seg.StaticResources);
++                    withRd.ThemeResources.AddRange(seg.ThemeResources);
++                    seg = withRd;
++                }
++
++                segment = seg;
++                break;
++            default:
++                if (n.Type is not null)
++                {
++                    type = TypeRef(n.Type);
++                }
++
++                if (n.Prop is not null)
++                {
++                    prop = PropRef(n.Prop);
++                }
++
++                break;
++        }
++
++        if (n.Const is { } c)
++        {
++            constant = Const(c);
++        }
++
++        var ins = new Xbf2Instruction
++        {
++            Opcode = n.Op,
++            Offset = offset,
++            TypeReference = type,
++            PropertyReference = prop,
++            SecondaryReference = prop2,
++            Constant = constant,
++            Text = n.Text,
++            Segment = segment,
++        };
++        _built[n] = ins;
++        return ins;
++    }
++
++    private ushort EnsureXmlns(int index)
++    {
++        while (_metadata.XmlNamespaces.Count <= index)
++        {
++            _metadata.XmlNamespaces.Add(Str(_xmlns[_metadata.XmlNamespaces.Count]));
++        }
++
++        return (ushort)index;
++    }
++}
+diff --git a/XbfKit/Schema/XbfSchema.cs b/XbfKit/Schema/XbfSchema.cs
+index c733931..9c5018b 100644
+--- a/XbfKit/Schema/XbfSchema.cs
++++ b/XbfKit/Schema/XbfSchema.cs
+@@ -139,6 +139,98 @@ internal sealed class XbfTrustedSchema
+         return false;
+     }
+ 
++    /// <summary>Gets whether the trusted type is an enum with known values.</summary>
++    internal bool IsEnum(int typeId) => typeId is > 0 and <= ushort.MaxValue && _enumValues.ContainsKey((ushort)typeId);
++
++    /// <summary>Parses an enum value by name (case-insensitive), number, or comma-separated flags.</summary>
++    internal bool TryParseEnum(int typeId, string text, out uint value)
++    {
++        value = 0;
++        if (!_enumValues.TryGetValue((ushort)typeId, out IReadOnlyDictionary<int, string>? values))
++        {
++            return false;
++        }
++
++        foreach (string raw in text.Split(','))
++        {
++            string part = raw.Trim();
++            if (int.TryParse(part, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int number))
++            {
++                value |= (uint)number;
++                continue;
++            }
++
++            bool found = false;
++            foreach ((int v, string n) in values)
++            {
++                if (string.Equals(n, part, StringComparison.OrdinalIgnoreCase))
++                {
++                    value |= (uint)v;
++                    found = true;
++                    break;
++                }
++            }
++
++            if (!found)
++            {
++                return false;
++            }
++        }
++
++        return true;
++    }
++
++    /// <summary>Finds a trusted property by declaring type id, walking the base chain.</summary>
++    internal bool TryGetPropertyIdOnType(ushort typeId, string propertyName, out ushort id)
++    {
++        while (typeId != 0)
++        {
++            if (_propertyIds.TryGetValue((typeId, propertyName), out id))
++            {
++                return true;
++            }
++
++            XbfTrustedType? type = GetType(typeId);
++            if (type is null || type.Value.BaseTypeId == typeId)
++            {
++                break;
++            }
++
++            typeId = type.Value.BaseTypeId;
++        }
++
++        id = 0;
++        return false;
++    }
++
++    /// <summary>Finds a trusted type by its fully qualified name only.</summary>
++    internal bool TryGetTypeIdByFullName(string fullName, out ushort id)
++    {
++        foreach ((ushort key, XbfTrustedType type) in _types)
++        {
++            if (type.FullName == fullName)
++            {
++                id = key;
++                return true;
++            }
++        }
++
++        id = 0;
++        return false;
++    }
++
++    /// <summary>Enumerates trusted types with a given simple name.</summary>
++    internal IEnumerable<ushort> GetTypeIdsByName(string name)
++    {
++        foreach ((ushort key, XbfTrustedType type) in _types)
++        {
++            if (type.Name == name)
++            {
++                yield return key;
++            }
++        }
++    }
++
+     /// <summary>Formats a trusted enum value, including valid flags combinations.</summary>
+     internal string? FormatEnumValue(int typeId, int value)
+     {
