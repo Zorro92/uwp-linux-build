@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import subprocess
@@ -108,6 +109,8 @@ def check_tools(finish_only: bool, profile: Profile) -> None:
     commands = ["uv", "openssl", "python3", "systemd-run", "systemctl", "systemd-cat"]
     if profile.frameworks:
         commands += ["curl"]
+    if launcher := shlex.split(os.environ.get("UWPLB_STAGE_LAUNCHER", "")):
+        commands.append(launcher[0])
     if "winui" in profile.frameworks:
         commands += ["unzip"]
     files = {
@@ -475,6 +478,31 @@ class Work:
                 raise BuildError(f"Output {output} already exists")
 
 
+# How long a stage may wait in UWPLB_STAGE_LAUNCHER's queue before systemd stops it.
+LAUNCHER_QUEUE_SECONDS = 7200
+
+
+def stage_launcher(stage) -> list[str]:
+    """UWPLB_STAGE_LAUNCHER as a command prefix for a stage with a memory size, else []."""
+    template = os.environ.get("UWPLB_STAGE_LAUNCHER", "")
+    if not template or not stage.memory:
+        return []
+    try:
+        return [part.format(mem=stage.memory, name=f"uwplb-{stage.name}") for part in shlex.split(template)]
+    except (ValueError, KeyError, IndexError) as error:
+        raise BuildError(f"Invalid UWPLB_STAGE_LAUNCHER ({error}); placeholders are {{mem}} and {{name}}") from error
+
+
+def record_memory_peak(work, stage) -> None:
+    """Write the peak memory of this stage's cgroup (cgroup v2 memory.peak, page cache included)."""
+    try:
+        path = Path("/proc/self/cgroup").read_text().strip().splitlines()[-1].split("::", 1)[1]
+        peak = int((Path("/sys/fs/cgroup") / path.lstrip("/") / "memory.peak").read_text())
+        write_json(work.root / "tmp" / f"{stage.name}-memory.json", {"peak": peak})
+    except (OSError, ValueError, IndexError):
+        pass
+
+
 @dataclass(frozen=True)
 class Stage:
     name: str
@@ -485,6 +513,8 @@ class Stage:
     needs: tuple[str, ...] = ()
     cached: bool = False
     packaging: bool = False
+    # Expected peak memory (e.g. "4G"). Only stages with a size go through UWPLB_STAGE_LAUNCHER.
+    memory: str | None = None
 
 
 def profile_stage(step: dict, *, packaging: bool = False) -> Stage:
@@ -505,6 +535,7 @@ def profile_stage(step: dict, *, packaging: bool = False) -> Stage:
     return Stage(
         name, (lambda w: w.cached(step)) if cached else (lambda w: w.hook(step["hook"], required=True)),
         step.get("timeout", 300), needs=tuple(step.get("needs", ())), cached=cached,
+        memory=step.get("memory"),
     )
 
 
@@ -520,18 +551,21 @@ def build_stages(profile: Profile, loose: bool) -> dict[str, Stage]:
     if profile.managed:
         compile_needs = app_needs
         if profile.xaml and not loose:
-            stages.append(Stage("xbf-task", lambda w: run("bash", SCRIPTS / "xbf/build-task.sh"), 1600))
+            stages.append(Stage("xbf-task", lambda w: run("bash", SCRIPTS / "xbf/build-task.sh"), 1600,
+                                memory="4G"))
             compile_needs += ("xbf-task",)
         compile_name = "xaml-csharp" if profile.xaml else "managed-build"
-        stages.append(Stage(compile_name, Work.compile_managed, 950, detail="compile", needs=compile_needs))
+        stages.append(Stage(compile_name, Work.compile_managed, 950, detail="compile", needs=compile_needs,
+                            memory="4G"))
         aot_needs = (compile_name,)
         if embed_xbf:
             stages.append(Stage("xbf-collect", Work.collect_xbf, needs=(compile_name,)))
             aot_needs += ("xbf-collect",)
-        stages.append(Stage("aot", Work.aot, 950, detail="publish", needs=aot_needs))
+        stages.append(Stage("aot", Work.aot, 950, detail="publish", needs=aot_needs, memory="6G"))
         app_needs = ("aot",)
     if embed_xbf and profile.pri.get("ci_roots"):
-        stages.append(Stage("pri-items", Work.pri_items, 950, detail="pri-items", optional=True))
+        stages.append(Stage("pri-items", Work.pri_items, 950, detail="pri-items", optional=True,
+                            memory="4G"))
     frameworks = profile.frameworks
     finish = [
         *([Stage("winui", Work.winui, needs=app_needs)] if "winui" in frameworks else []),
@@ -635,7 +669,7 @@ class Build:
             "result": "failed",
             "stages": [
                 {"name": stage.name, "start": None, "duration": None, "exit_code": None,
-                 "result": "skipped", "unit": None}
+                 "result": "skipped", "unit": None, "memory": stage.memory, "memory_peak": None}
                 for stage in self.stages.values()
             ],
         }
@@ -716,15 +750,21 @@ class Build:
         # Quote the fixed command fields for systemd's ExecStopPost syntax.
         replay = " ".join(json.dumps(str(arg), ensure_ascii=False).replace("%", "%%")
                           for arg in (sys.executable, SCRIPTS / "build.py", "--_replay", stage.name))
+        command = [sys.executable, "-u", SCRIPTS / "build.py", "--_stage", stage.name]
+        runtime = stage.limit
+        if launcher := stage_launcher(stage):
+            # The launcher may queue the stage; the stage's own limit starts when it runs.
+            command = [*launcher, "timeout", "--kill-after=15", f"{stage.limit}s", *command]
+            runtime = stage.limit + LAUNCHER_QUEUE_SECONDS
         with log.open("ab") as output:
             process = subprocess.Popen([
                 "systemd-run", "--user", f"--unit={unit}", "--wait", "--collect", "--quiet",
-                "--expand-environment=no", "-p", f"RuntimeMaxSec={stage.limit}s",
+                "--expand-environment=no", "-p", f"RuntimeMaxSec={runtime}s",
                 "-p", "TimeoutStopSec=15s", "-p", "KillMode=control-group",
                 "-p", f"WorkingDirectory={Path.cwd()}", "-p", f"EnvironmentFile={environment}",
                 "-p", f"StandardOutput=append:{log}", "-p", "StandardError=inherit",
                 "-p", "LogRateLimitIntervalSec=0", "-p", f"ExecStopPost=-{replay}",
-                "--", sys.executable, "-u", SCRIPTS / "build.py", "--_stage", stage.name,
+                "--", *command,
             ], start_new_session=True, stdout=output, stderr=output)
             self.units[unit] = process
             while not self.signals.received:
@@ -756,7 +796,14 @@ class Build:
         cache_record = self.work.root / "tmp" / f"{stage.name}-cache.json"
         if stage.cached:
             cache_record.unlink(missing_ok=True)
+        memory_record = self.work.root / "tmp" / f"{stage.name}-memory.json"
+        memory_record.unlink(missing_ok=True)
         status = self.service(stage, unit, environment)
+        try:
+            entry["memory_peak"] = json.loads(memory_record.read_text())["peak"]
+            memory_record.unlink()
+        except (OSError, ValueError, KeyError):
+            entry["memory_peak"] = None
         duration = time.monotonic() - started
         result = "failed" if status else "built"
         message = f"{int(duration)} s\texit {status}"
@@ -963,7 +1010,10 @@ def main() -> int:
             stage = build_stages(work.profile, work.loose)[sys.argv[2]]
             if sys.argv[1] == "--_replay":
                 return replay_log(work, stage)
-            stage.action(work)
+            try:
+                stage.action(work)
+            finally:
+                record_memory_peak(work, stage)
             return 0
 
         args = parse_args()

@@ -121,8 +121,9 @@ Use `[[build_steps]]` to add named stages between restore and compilation.
 Use `[[finish_steps]]` to add named hooks before layout, including when packaging
 existing work. Both lists run in declaration order. A hook stage sets `name` and
 `hook`, the function in `profile.py` to call with the same work context. Each step's
-optional `needs` lists earlier stage names, and `timeout` sets its time limit in
-seconds (default 300). Profile stages are available to `--only` and `--from`.
+optional `needs` lists earlier stage names, `timeout` sets its time limit in
+seconds (default 300), and `memory` (e.g. `"4G"`) its expected peak memory, which
+sends it through `UWPLB_STAGE_LAUNCHER` when that is set. Profile stages are available to `--only` and `--from`.
 
 ```toml
 [[build_steps]]
@@ -135,6 +136,7 @@ toolkit_inputs = ["native/bin"]
 settings = ["UWPLB_MYAPP_COMPILER"]
 needs = ["restore"]
 timeout = 1800
+memory = "4G"
 ```
 
 A cached native build step has an executable `script` relative to the profile

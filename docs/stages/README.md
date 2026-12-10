@@ -17,7 +17,16 @@ The `all-linux-<version>-run-<id>.json` record contains:
 - the per-build flags (`rebuild`, `loose_xaml`);
 - `settings`: every `UWPLB_*` setting the build used (excluding internal `UWPLB_RUN_*` variables);
 - `result` (`built`, `failed`, or `interrupted`) and `stages` (each stage's `name`, `start`,
-  `duration`, `exit_code`, `result`, and `unit`).
+  `duration`, `exit_code`, `result`, `unit`, `memory`, and `memory_peak`).
+
+`memory` is the stage's declared size (`4G` for the XAML task, compile and PRI items, `6G` for AOT, a
+profile step's `memory`, or null). `memory_peak` is the peak of the stage's cgroup in bytes
+(cgroup v2 `memory.peak`, page cache included, so it overstates what the stage needs).
+
+`UWPLB_STAGE_LAUNCHER` (see `config.example.env`) runs every stage with a size through a command
+prefix such as a shared memory queue, e.g. `my-queue --mem {mem} --name {name} --`. With a
+launcher, the stage's time limit starts when the launcher runs it, and the unit allows up to 2 h of
+waiting before that.
 
 Per-build choices are flags only (`--profile`, `--commit`, `--loose-xaml`, `--rebuild`, `--from`,
 `--only`). A set `UWPLB_REBUILD` is refused with an error pointing to `--rebuild`.
