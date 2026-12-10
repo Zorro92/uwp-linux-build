@@ -552,20 +552,20 @@ def build_stages(profile: Profile, loose: bool) -> dict[str, Stage]:
         compile_needs = app_needs
         if profile.xaml and not loose:
             stages.append(Stage("xbf-task", lambda w: run("bash", SCRIPTS / "xbf/build-task.sh"), 1600,
-                                memory="4G"))
+                                memory="1G"))
             compile_needs += ("xbf-task",)
         compile_name = "xaml-csharp" if profile.xaml else "managed-build"
         stages.append(Stage(compile_name, Work.compile_managed, 950, detail="compile", needs=compile_needs,
-                            memory="4G"))
+                            memory="2G"))
         aot_needs = (compile_name,)
         if embed_xbf:
             stages.append(Stage("xbf-collect", Work.collect_xbf, needs=(compile_name,)))
             aot_needs += ("xbf-collect",)
-        stages.append(Stage("aot", Work.aot, 950, detail="publish", needs=aot_needs, memory="6G"))
+        stages.append(Stage("aot", Work.aot, 950, detail="publish", needs=aot_needs, memory="4G"))
         app_needs = ("aot",)
     if embed_xbf and profile.pri.get("ci_roots"):
         stages.append(Stage("pri-items", Work.pri_items, 950, detail="pri-items", optional=True,
-                            memory="4G"))
+                            memory="2G"))
     frameworks = profile.frameworks
     finish = [
         *([Stage("winui", Work.winui, needs=app_needs)] if "winui" in frameworks else []),

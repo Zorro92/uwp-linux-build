@@ -19,8 +19,8 @@ The `all-linux-<version>-run-<id>.json` record contains:
 - `result` (`built`, `failed`, or `interrupted`) and `stages` (each stage's `name`, `start`,
   `duration`, `exit_code`, `result`, `unit`, `memory`, and `memory_peak`).
 
-`memory` is the stage's declared size (`4G` for the XAML task, compile and PRI items, `6G` for AOT, a
-profile step's `memory`, or null). `memory_peak` is the peak of the stage's cgroup in bytes
+`memory` is the stage's declared size (`1G` for the XAML task, `2G` for compile and PRI items, `4G` for
+AOT, a profile step's `memory`, or null). `memory_peak` is the peak of the stage's cgroup in bytes
 (cgroup v2 `memory.peak`, page cache included, so it overstates what the stage needs).
 
 `UWPLB_STAGE_LAUNCHER` (see `config.example.env`) runs every stage with a size through a command
