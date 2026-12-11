@@ -493,11 +493,32 @@ def stage_launcher(stage) -> list[str]:
         raise BuildError(f"Invalid UWPLB_STAGE_LAUNCHER ({error}); placeholders are {{mem}} and {{name}}") from error
 
 
+def current_cgroup() -> str:
+    """This process's cgroup v2 path, or "" if it cannot be read."""
+    try:
+        return Path("/proc/self/cgroup").read_text().strip().splitlines()[-1].split("::", 1)[1]
+    except (OSError, IndexError):
+        return ""
+
+
+def check_launcher_nesting() -> None:
+    """Refuse to run the whole build inside the queue that its own stages wait in.
+
+    Only for the coordinator: the stages it starts belong in that slice.
+    """
+    launcher = os.environ.get("UWPLB_STAGE_LAUNCHER", "").strip()
+    slice_name = os.environ.get("UWPLB_STAGE_LAUNCHER_SLICE", "")
+    if launcher and slice_name and slice_name in current_cgroup().split("/"):
+        raise BuildError(
+            f"This build is already running inside the stage launcher's queue ({slice_name}). Its stages queue "
+            "themselves through UWPLB_STAGE_LAUNCHER and could wait on the outer job forever. "
+            "Run the build directly, without the outer launcher.")
+
+
 def record_memory_peak(work, stage) -> None:
     """Write the peak memory of this stage's cgroup (cgroup v2 memory.peak, page cache included)."""
     try:
-        path = Path("/proc/self/cgroup").read_text().strip().splitlines()[-1].split("::", 1)[1]
-        peak = int((Path("/sys/fs/cgroup") / path.lstrip("/") / "memory.peak").read_text())
+        peak = int((Path("/sys/fs/cgroup") / current_cgroup().lstrip("/") / "memory.peak").read_text())
         write_json(work.root / "tmp" / f"{stage.name}-memory.json", {"peak": peak})
     except (OSError, ValueError, IndexError):
         pass
@@ -929,6 +950,7 @@ def locked_build(args, work: Work, work_base: Path, signals: Signals) -> None:
 def configure(args) -> tuple[Work, Path]:
     check_version(args.version)
     load_config()
+    check_launcher_nesting()
     selection = args.profile or os.environ.get("UWPLB_PROFILE")
     if not selection:
         raise BuildError("App profile required. Pass --profile DIR or set UWPLB_PROFILE.")

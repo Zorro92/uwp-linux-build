@@ -28,6 +28,10 @@ prefix such as a shared memory queue, e.g. `my-queue --mem {mem} --name {name} -
 launcher, the stage's time limit starts when the launcher runs it, and the unit allows up to 2 h of
 waiting before that.
 
+Don't start the whole build through the launcher: it would hold a place in the queue while its stages
+wait there. `UWPLB_STAGE_LAUNCHER_SLICE` names the systemd slice the launcher uses, so the runner can
+refuse such a build before any stage.
+
 Per-build choices are flags only (`--profile`, `--commit`, `--loose-xaml`, `--rebuild`, `--from`,
 `--only`). A set `UWPLB_REBUILD` is refused with an error pointing to `--rebuild`.
 
