@@ -39,7 +39,7 @@ Profiles configure which build stages run (`app.managed`, `app.xaml`, `pri.embed
 ## Prerequisites
 
 - .NET SDK 10 or 11 (for managed profiles), Rust with the `x86_64-pc-windows-msvc` target (for
-  cached native steps), `uv`, podman, git, jq, ripgrep, fd, curl, unzip, openssl, a C/C++ compiler,
+  cached native steps), `uv`, `unshare` (util-linux) with user namespaces, git, jq, ripgrep, fd, curl, unzip, openssl, a C/C++ compiler,
   make, and the OpenSSL and libcurl development headers (for building the tools; CMake comes through
   `uv`).
 - A running systemd user manager and systemd 254 or later for transient build services.
@@ -47,8 +47,8 @@ Profiles configure which build stages run (`app.managed`, `app.xaml`, `pri.embed
   - the Windows SDK and Visual Studio UWP XAML MSBuild files (extracted without an installer; needed
     for XAML profiles);
   - an xwin sysroot (Windows CRT/SDK headers and import libraries);
-  - `clang-cl`, `lld-link` and `llvm-lib`: a pinned host LLVM (`UWPLB_CROSS=host`) or a podman image
-    that also has `nasm` and `ninja` (`UWPLB_XWIN_IMAGE`, the default);
+  - `clang-cl`, `lld-link` and `llvm-lib`: a pinned host LLVM release (the default; `UWPLB_LLVM_DIR`
+    and `UWPLB_LLVM_VERSION`), or a podman image with them (`UWPLB_CROSS=podman`, `UWPLB_XWIN_IMAGE`);
   - a signing certificate (`.pfx`, `.pem`, and `.cer`) whose subject matches the manifest Publisher.
 - About 10 GB of work space; put `UWPLB_HOME` on a scratch disk, not in the repo.
 

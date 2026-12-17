@@ -37,7 +37,7 @@ load_config() {
   : "${UWPLB_NUGET_DIR:=$UWPLB_HOME/nuget}"
   : "${UWPLB_XWIN_SYSROOT:=$UWPLB_HOME/xwin}"
   : "${UWPLB_XWIN_IMAGE:=localhost/uwplb-xwin:latest}"
-  : "${UWPLB_CROSS:=podman}"
+  : "${UWPLB_CROSS:=host}"
   : "${UWPLB_LLVM_DIR:=$UWPLB_HOME/llvm}"
   : "${UWPLB_LLVM_VERSION:=}"
   : "${UWPLB_CARGO_REGISTRY:=${CARGO_HOME:-$HOME/.cargo}/registry}"

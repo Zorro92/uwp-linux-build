@@ -97,13 +97,13 @@ Fedora 45, which ships only OpenSSL 4, .NET 10 aborts with `No usable version of
 put OpenSSL 3 `libssl.so.3` and `libcrypto.so.3` in a directory and set
 `UWPLB_DOTNET_LD_LIBRARY_PATH` (prepended to `LD_LIBRARY_PATH`).
 
-## 4. Cross-compilers: host LLVM or podman image, and xwin sysroot
+## 4. Cross-compilers: host LLVM (or podman image), and xwin sysroot
 
 Required for NativeAOT linking (`app.managed = true`) and for profiles with cached native build
-steps. `UWPLB_CROSS` picks where `clang-cl`, `lld-link` and `llvm-lib` run: `podman` (the default,
-the image below) or `host` (an LLVM install on this machine).
+steps. `UWPLB_CROSS` picks where `clang-cl`, `lld-link` and `llvm-lib` run: `host` (the default, an
+LLVM install on this machine) or `podman` (the image below).
 
-### Host LLVM (`UWPLB_CROSS=host`)
+### Host LLVM (`UWPLB_CROSS=host`, default)
 
 Unpack an official LLVM release (tested: 23.1.8, `LLVM-23.1.8-Linux-X64.tar.xz` from the
 llvm-project GitHub releases) into its own versioned directory and point `UWPLB_LLVM_DIR` at it. Set
@@ -116,7 +116,9 @@ empty network namespace), like the image's `--network=none`; the runner checks t
 namespaces work. The native step cache key uses the LLVM version string and the hashes of the
 `clang-cl`, `lld-link`, `llvm-lib` and `llvm-rc` binaries instead of the image ID.
 
-### Cross-compile container image (`UWPLB_XWIN_IMAGE`)
+### Cross-compile container image (`UWPLB_CROSS=podman`, `UWPLB_XWIN_IMAGE`)
+
+Optional: only needed if you set `UWPLB_CROSS=podman` instead of using a host LLVM.
 
 Build a podman image from this Containerfile (`podman build -t localhost/uwplb-xwin:latest .`, the
 default `UWPLB_XWIN_IMAGE`), or point `UWPLB_XWIN_IMAGE` at another tag in `config.env`:

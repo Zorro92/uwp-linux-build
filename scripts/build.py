@@ -159,7 +159,8 @@ def check_host_llvm() -> None:
     """UWPLB_CROSS=host: the LLVM tools exist, their version is the pinned one, and unshare works."""
     pin = os.environ["UWPLB_LLVM_VERSION"]
     if not pin:
-        raise BuildError("UWPLB_CROSS=host needs UWPLB_LLVM_VERSION (e.g. 23.1.8) in config.env")
+        raise BuildError("UWPLB_CROSS=host (the default) needs UWPLB_LLVM_VERSION (e.g. 23.1.8) in config.env, "
+                         "or set UWPLB_CROSS=podman; see docs/toolchain-setup.md")
     tools = Path(os.environ["UWPLB_LLVM_DIR"]) / "bin"
     for name in ("clang-cl", "lld-link", "llvm-lib"):
         if not os.access(tools / name, os.X_OK):
