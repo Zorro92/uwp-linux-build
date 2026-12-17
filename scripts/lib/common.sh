@@ -37,6 +37,9 @@ load_config() {
   : "${UWPLB_NUGET_DIR:=$UWPLB_HOME/nuget}"
   : "${UWPLB_XWIN_SYSROOT:=$UWPLB_HOME/xwin}"
   : "${UWPLB_XWIN_IMAGE:=localhost/uwplb-xwin:latest}"
+  : "${UWPLB_CROSS:=podman}"
+  : "${UWPLB_LLVM_DIR:=$UWPLB_HOME/llvm}"
+  : "${UWPLB_LLVM_VERSION:=}"
   : "${UWPLB_CARGO_REGISTRY:=${CARGO_HOME:-$HOME/.cargo}/registry}"
   : "${UWPLB_SIGN_PFX:=$UWPLB_HOME/test-cert/test.pfx}"
   : "${UWPLB_SIGN_PEM:=${UWPLB_SIGN_PFX%.pfx}.pem}"
@@ -60,7 +63,13 @@ load_config() {
     UWPLB_NUGET_DIR UWPLB_XWIN_SYSROOT UWPLB_XWIN_IMAGE UWPLB_CARGO_REGISTRY UWPLB_SIGN_PFX UWPLB_SIGN_PEM \
     UWPLB_SIGN_CER UWPLB_REQUIRE_MOUNT UWPLB_MUXC_DIR UWPLB_XBFKIT_DIR UWPLB_PRI UWPLB_MAKEMSIX \
     UWPLB_OSSLSIGNCODE UWPLB_MUXC_TASK_DIR UWPLB_DOTNET_LD_LIBRARY_PATH UWPLB_STAGE_LAUNCHER \
-    UWPLB_STAGE_LAUNCHER_SLICE
+    UWPLB_STAGE_LAUNCHER_SLICE UWPLB_CROSS UWPLB_LLVM_DIR UWPLB_LLVM_VERSION
+}
+
+# offline CMD...: runs a host tool in a new, empty network namespace as the same user (no root), the
+# host counterpart of the containers' --network=none.
+offline() {
+  unshare --net --map-current-user -- "$@"
 }
 
 # dotnet_env: environment for dotnet. UWPLB_DOTNET_LD_LIBRARY_PATH (a folder with OpenSSL 3's

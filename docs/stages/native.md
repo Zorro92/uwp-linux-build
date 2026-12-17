@@ -11,15 +11,17 @@ outputs to `UWPLB_RUN_NATIVE_OUTPUT` (a directory under `UWPLB_STATE_DIR` declar
 Scripts can source `$UWPLB_REPO/scripts/lib/common.sh` and use the cross-compiler wrappers in
 `$UWPLB_REPO/scripts/native/bin/`:
 
-- `clang-cl` and `llvm-lib` run inside `$UWPLB_XWIN_IMAGE` with `$UWPLB_XWIN_SYSROOT` headers and
-  import libraries.
+- `clang-cl` and `llvm-lib` run from `$UWPLB_LLVM_DIR` without network access (`UWPLB_CROSS=host`)
+  or inside `$UWPLB_XWIN_IMAGE`, with `$UWPLB_XWIN_SYSROOT` headers and import libraries.
+- Profile scripts that call other host tools can use `offline CMD...` from `common.sh` (an empty
+  network namespace, like the image's `--network=none`).
 - `lld-link` invokes the Rust toolchain's `rust-lld -flavor link` with the xwin library paths.
 
 ## Gotchas
 
-- Clear `RUSTC_WRAPPER` in native build scripts so `cc-rs` does not send containerized `clang-cl`
+- Clear `RUSTC_WRAPPER` in native build scripts so `cc-rs` does not send the wrapped `clang-cl`
   through a host `sccache`.
-- The podman wrappers mount `UWPLB_WORK_DIR`, `UWPLB_STATE_DIR`, `UWPLB_XWIN_SYSROOT` (read-only),
+- With `UWPLB_CROSS=podman`, the wrappers mount `UWPLB_WORK_DIR`, `UWPLB_STATE_DIR`, `UWPLB_XWIN_SYSROOT` (read-only),
   and `UWPLB_CARGO_REGISTRY` (read-only) at their host paths. If the Cargo registry is a symlink,
   the runner also mounts its physical path so `cc-rs` can start in the working directory Cargo gives
   it.
@@ -46,7 +48,9 @@ The cache key hashes inputs by content (not mtime):
   (recursively, skipping `target/` directories), plus `scripts/lib/common.sh`;
 - the values of declared `settings` environment variables;
 - the cache keys of any cached prerequisites listed in `needs`;
-- the `$UWPLB_XWIN_IMAGE` ID, the xwin sysroot `DONE` file, `rustc -vV`, `cargo -V`, the Rust
+- the cross tools: the `$UWPLB_XWIN_IMAGE` ID, or with `UWPLB_CROSS=host` the LLVM version and the
+  hashes of its `clang-cl`, `lld-link`, `llvm-lib` and `llvm-rc` binaries;
+- the xwin sysroot `DONE` file, `rustc -vV`, `cargo -V`, the Rust
   sysroot path, the physical Cargo registry path, and the source and state directory paths.
 
 The runner keeps the 8 most recently used entries per stage. `--rebuild` bypasses reuse and

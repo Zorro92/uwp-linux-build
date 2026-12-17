@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# clang-cl / llvm-lib (symlink) from the xwin podman image, for cc-rs. The work dir (sources), the state
-# dir (cargo target dir, native step outputs) and the cargo registry are mounted at their host paths.
+# clang-cl / llvm-lib (symlink) for cc-rs, from $UWPLB_LLVM_DIR without network access (UWPLB_CROSS=host)
+# or from the xwin podman image. In the image, the work dir (sources), the state dir (cargo target dir,
+# native step outputs) and the cargo registry are mounted at their host paths.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=SCRIPTDIR/../../lib/common.sh
@@ -14,6 +15,9 @@ if [[ $compiler == clang-cl ]]; then
   for dir in crt/include sdk/include/{ucrt,shared,um,winrt}; do
     flags+=("/imsvc$sysroot/$dir")
   done
+fi
+if [[ $UWPLB_CROSS == host ]]; then
+  exec timeout -s KILL 180 unshare --net --map-current-user -- "$UWPLB_LLVM_DIR/bin/$compiler" "${flags[@]}" "$@"
 fi
 exec timeout -s KILL 180 podman run --rm --network=none --cgroups=disabled \
   --entrypoint "/usr/bin/$compiler" -v "$UWPLB_WORK_DIR:$UWPLB_WORK_DIR" -v "$UWPLB_STATE_DIR:$UWPLB_STATE_DIR" \

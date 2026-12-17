@@ -47,7 +47,8 @@ Profiles configure which build stages run (`app.managed`, `app.xaml`, `pri.embed
   - the Windows SDK and Visual Studio UWP XAML MSBuild files (extracted without an installer; needed
     for XAML profiles);
   - an xwin sysroot (Windows CRT/SDK headers and import libraries);
-  - a podman image with `clang-cl`, `lld-link`, `llvm-lib`, `nasm`, and `ninja` (`UWPLB_XWIN_IMAGE`);
+  - `clang-cl`, `lld-link` and `llvm-lib`: a pinned host LLVM (`UWPLB_CROSS=host`) or a podman image
+    that also has `nasm` and `ninja` (`UWPLB_XWIN_IMAGE`, the default);
   - a signing certificate (`.pfx`, `.pem`, and `.cer`) whose subject matches the manifest Publisher.
 - About 10 GB of work space; put `UWPLB_HOME` on a scratch disk, not in the repo.
 

@@ -5,12 +5,13 @@
 Runs for managed profiles (`app.managed = true`). Executes NativeAOT `dotnet publish -r win-x64 -c
 Release` of the profile's project. ILC runs on Linux (`IlcUseEnvironmentalTools=true`,
 `DisableUnsupportedError=true`); native linking goes to `CppLinker=scripts/aot/lld-link`, which runs
-`lld-link` from `$UWPLB_XWIN_IMAGE` with the xwin import libraries. Output:
+`lld-link` from `$UWPLB_LLVM_DIR` (`UWPLB_CROSS=host`, without network access) or from
+`$UWPLB_XWIN_IMAGE`, with the xwin import libraries. Output:
 `bin/x64/Release/<tfm>/win-x64/native/<output_name>.exe`.
 
 Gotchas:
 
-- The linker container mounts `UWPLB_WORK_DIR` and `UWPLB_NUGET_DIR` (the NativeAOT runtime
+- With `UWPLB_CROSS=podman`, the linker container mounts `UWPLB_WORK_DIR` and `UWPLB_NUGET_DIR` (the NativeAOT runtime
   libraries) at their host paths; anything ILC passes from elsewhere would be missing.
 - No ReadyToRun, no native debug symbols, no PRI (`AppxGeneratePriEnabled=false`).
 - `UWPLB_MUXC_STACK=1` enables full exception messages from the patched XAML compiler.

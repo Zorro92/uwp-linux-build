@@ -10,7 +10,7 @@ replaced:
 | XAML → generated C# | VS UWP XAML compiler (.NET Framework task) | microsoft-ui-xaml `src/XamlCompiler` (MIT) built for .NET with a UWP mode: `patches/muxc/` |
 | XAML → XBF | `genxbf.dll` | XbfKit (MIT) GenXbf port, called in-process by the compiler task: `patches/xbfkit/`, `patches/muxc/xbfkit/` |
 | C# compile, CsWinRT, ILC | MSBuild + .NET SDK | the same, on Linux .NET (`EnableWindowsTargeting=true`), with the extracted SDK/VS MSBuild files |
-| Native AOT link | `link.exe` | `lld-link` from a podman image + xwin sysroot (`scripts/aot/lld-link`) |
+| Native AOT link | `link.exe` | `lld-link` from a host LLVM or a podman image + xwin sysroot (`scripts/aot/lld-link`) |
 | App native DLLs / exes (C/C++/Rust) | MSVC | profile `[[build_steps]]` using `scripts/native/bin/` (`clang-cl`, `lld-link`, `llvm-lib`) + xwin sysroot |
 | `resources.pri` | `makepri.exe` | pri-rs (MIT) with embedded-data support: `patches/pri-rs/`, item order from `scripts/pri/gen-order.py` |
 | Pack MSIX | `makeappx.exe` | Microsoft msix-packaging `makemsix` built for Linux (`SKIP_BUNDLES=ON`) |

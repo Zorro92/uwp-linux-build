@@ -97,10 +97,24 @@ Fedora 45, which ships only OpenSSL 4, .NET 10 aborts with `No usable version of
 put OpenSSL 3 `libssl.so.3` and `libcrypto.so.3` in a directory and set
 `UWPLB_DOTNET_LD_LIBRARY_PATH` (prepended to `LD_LIBRARY_PATH`).
 
-## 4. Cross-compilers: podman image and xwin sysroot
+## 4. Cross-compilers: host LLVM or podman image, and xwin sysroot
 
 Required for NativeAOT linking (`app.managed = true`) and for profiles with cached native build
-steps.
+steps. `UWPLB_CROSS` picks where `clang-cl`, `lld-link` and `llvm-lib` run: `podman` (the default,
+the image below) or `host` (an LLVM install on this machine).
+
+### Host LLVM (`UWPLB_CROSS=host`)
+
+Unpack an official LLVM release (tested: 23.1.8, `LLVM-23.1.8-Linux-X64.tar.xz` from the
+llvm-project GitHub releases) into its own versioned directory and point `UWPLB_LLVM_DIR` at it. Set
+`UWPLB_LLVM_VERSION` to the same version: the runner compares it with `clang-cl --version` before
+any stage runs and stops on a mismatch, so a different LLVM can't slip into a build unnoticed. Keep
+each version in its own directory rather than upgrading one in place.
+
+The wrappers run the host tools through `unshare --net --map-current-user` (the same user, in an
+empty network namespace), like the image's `--network=none`; the runner checks that user
+namespaces work. The native step cache key uses the LLVM version string and the hashes of the
+`clang-cl`, `lld-link`, `llvm-lib` and `llvm-rc` binaries instead of the image ID.
 
 ### Cross-compile container image (`UWPLB_XWIN_IMAGE`)
 
@@ -131,7 +145,7 @@ first invocation was not recorded).
 
 Stable Rust (1.100.0 used) with target `x86_64-pc-windows-msvc`. Native Rust libraries link with the
 toolchain's `rust-lld -flavor link` through `scripts/native/bin/lld-link`; C/C++ code goes through
-`scripts/native/bin/clang-cl` in the image.
+`scripts/native/bin/clang-cl` (host LLVM or the image).
 
 App-specific tools (such as meson or a Wine-wrapped shader compiler) are managed by the app's own
 profile.

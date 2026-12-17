@@ -128,8 +128,11 @@ def check_tools(finish_only: bool, profile: Profile) -> None:
             directories.update(UWPLB_KITS_DIR="", UWPLB_VS_DIR="MSBuild")
         if profile.embed_xbf:
             commands += ["fd"]
-    if managed or native_steps:
-        commands += ["podman"]
+    cross = (managed or native_steps) and os.environ["UWPLB_CROSS"]
+    if cross not in (False, "host", "podman"):
+        raise BuildError(f"UWPLB_CROSS must be host or podman, not {cross!r}")
+    if cross:
+        commands += ["podman"] if cross == "podman" else ["unshare"]
         directories["UWPLB_XWIN_SYSROOT"] = "crt"
     if native_steps:
         commands += ["cargo", "rustc"]
@@ -144,10 +147,42 @@ def check_tools(finish_only: bool, profile: Profile) -> None:
         path = Path(os.environ[key])
         if not path.is_file():
             raise BuildError(f"Missing {name} ({key}): {path}")
-    if managed or native_steps:
+    if cross == "podman":
         image = os.environ["UWPLB_XWIN_IMAGE"]
         if subprocess.run(["podman", "image", "exists", image]).returncode:
             raise BuildError(f"Missing podman image {image} (UWPLB_XWIN_IMAGE)")
+    elif cross == "host":
+        check_host_llvm()
+
+
+def check_host_llvm() -> None:
+    """UWPLB_CROSS=host: the LLVM tools exist, their version is the pinned one, and unshare works."""
+    pin = os.environ["UWPLB_LLVM_VERSION"]
+    if not pin:
+        raise BuildError("UWPLB_CROSS=host needs UWPLB_LLVM_VERSION (e.g. 23.1.8) in config.env")
+    tools = Path(os.environ["UWPLB_LLVM_DIR"]) / "bin"
+    for name in ("clang-cl", "lld-link", "llvm-lib"):
+        if not os.access(tools / name, os.X_OK):
+            raise BuildError(f"Missing {tools / name} (UWPLB_LLVM_DIR)")
+    version = capture(str(tools / "clang-cl"), "--version").decode().splitlines()[0]
+    if not version.startswith(f"clang version {pin} ") and version != f"clang version {pin}":
+        raise BuildError(f"{tools / 'clang-cl'} is {version!r}, but UWPLB_LLVM_VERSION is {pin}")
+    if subprocess.run(["unshare", "--net", "--map-current-user", "--", "true"]).returncode:
+        raise BuildError("unshare --net --map-current-user failed; UWPLB_CROSS=host needs user namespaces")
+
+
+def cross_toolchain_id() -> bytes:
+    """Identifies the cross tools for cache keys: the image ID, or the host LLVM's version and binaries."""
+    if os.environ["UWPLB_CROSS"] == "podman":
+        return capture("podman", "image", "inspect", "--format", "{{.Id}}",
+                       os.environ["UWPLB_XWIN_IMAGE"]).rstrip(b"\n")
+    tools = Path(os.environ["UWPLB_LLVM_DIR"]) / "bin"
+    digest = hashlib.sha256(b"host-llvm\0" + capture(str(tools / "clang-cl"), "--version"))
+    for name in ("clang-cl", "lld-link", "llvm-lib", "llvm-rc"):
+        path = (tools / name).resolve()
+        if path.is_file():
+            digest.update(os.fsencode(name) + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest().encode()
 
 
 def files_hash(root: Path, *paths: str) -> bytes:
@@ -218,8 +253,7 @@ class Work:
             raise BuildError(f"Missing {name} hook in {self.profile.directory / 'profile.py'}")
 
     def cache_key(self, step: dict) -> str:
-        image = capture("podman", "image", "inspect", "--format", "{{.Id}}",
-                        os.environ["UWPLB_XWIN_IMAGE"]).rstrip(b"\n")
+        image = cross_toolchain_id()
         sysroot = hashlib.sha256((Path(os.environ["UWPLB_XWIN_SYSROOT"]) / "DONE").read_bytes())
         # Toolchain and project paths can reach the PDB and therefore the PE header.
         registry = Path(os.environ["UWPLB_CARGO_REGISTRY"]).resolve()
@@ -325,6 +359,8 @@ class Work:
         print(f"collected {n} .xbf files")
 
     def use_podman_shim(self) -> None:
+        if os.environ["UWPLB_CROSS"] != "podman":
+            return
         podman = shutil.which("podman")
         if not podman:
             raise BuildError("Missing command: podman")

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# lld-link wrapper for ILC (CppLinker): runs lld-link from the xwin podman image with the xwin CRT/SDK
-# import libraries. /Brepro: no link time stamp; the PE time stamp and PDB GUID are hashes of the
+# lld-link wrapper for ILC (CppLinker): runs lld-link from $UWPLB_LLVM_DIR without network access
+# (UWPLB_CROSS=host) or from the xwin podman image, with the xwin CRT/SDK import libraries. /Brepro: no link time stamp; the PE time stamp and PDB GUID are hashes of the
 # output, so two links of the same objects give the same bytes. The work dir (objects, output) and the
-# NuGet cache (NativeAOT runtime libraries) are mounted at their host paths, so the paths ILC passes
-# stay valid.
+# NuGet cache (NativeAOT runtime libraries) are mounted into the image at their host paths, so the
+# paths ILC passes stay valid.
 #
 # Library names are matched case-insensitively: ILC asks for e.g. "Synchronization.lib" (.NET 11),
 # while xwin only has the lower-case and upper-case spellings. A bare *.lib name (in the arguments or a
@@ -39,8 +39,11 @@ for name in "${names[@]}"; do
   done
 done
 
+links=(/Brepro "/libpath:${libdirs[0]}" "/libpath:${libdirs[1]}" "/libpath:${libdirs[2]}" "/libpath:$alias_dir")
+if [[ $UWPLB_CROSS == host ]]; then
+  exec timeout -s KILL 180 unshare --net --map-current-user -- "$UWPLB_LLVM_DIR/bin/lld-link" "$@" "${links[@]}"
+fi
 exec timeout -s KILL 180 podman run --rm --network=none --entrypoint /usr/bin/lld-link \
   -v "$UWPLB_WORK_DIR:$UWPLB_WORK_DIR" -v "$UWPLB_NUGET_DIR:$UWPLB_NUGET_DIR:ro" \
   -v "$sysroot:$sysroot:ro" -w "$PWD" \
-  "$UWPLB_XWIN_IMAGE" "$@" /Brepro \
-  "/libpath:${libdirs[0]}" "/libpath:${libdirs[1]}" "/libpath:${libdirs[2]}" "/libpath:$alias_dir"
+  "$UWPLB_XWIN_IMAGE" "$@" "${links[@]}"
